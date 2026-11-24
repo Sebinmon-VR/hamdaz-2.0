@@ -95,6 +95,7 @@ from app.models.payroll import (
     RunStatus,
 )
 from app.models.employment import EmployeeExit, EmploymentEvent, ExitKind
+from app.models.hr_calendar import CalendarKind, HrCalendarEntry, HrCalendarSeen, Office
 from app.models.enquiry import EnquiryAnalysis, EnquiryDocument, EnquiryLine
 from app.models.hr import (
     CLOSED_STAGES,
@@ -135,6 +136,10 @@ from app.models.zoho import ZohoToken
 __all__ = [
     "WebsiteEnquiry",
     "WebsiteEnquiryStatus",
+    "CalendarKind",
+    "HrCalendarEntry",
+    "HrCalendarSeen",
+    "Office",
     "EmployeeExit",
     "EmploymentEvent",
     "ExitKind",

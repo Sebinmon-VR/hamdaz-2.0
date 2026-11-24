@@ -45,6 +45,7 @@ from app.followups.mailer import FollowupMailer
 from app.followups.router import router as followups_router
 from app.followups.worker import FollowupWorker
 from app.forms.router import router as templates_router
+from app.hr.calendar_router import router as hr_calendar_router
 from app.hr.public import router as careers_router
 from app.hr.router import router as hr_router
 from app.hr.staff_router import router as hr_staff_router
@@ -373,6 +374,7 @@ def create_app() -> FastAPI:
         app.include_router(agents_router, prefix=settings.api_prefix)
     app.include_router(templates_router, prefix=settings.api_prefix)
     app.include_router(hr_staff_router, prefix=settings.api_prefix)
+    app.include_router(hr_calendar_router, prefix=settings.api_prefix)
     app.include_router(hr_router, prefix=settings.api_prefix)
     app.include_router(finance_router, prefix=settings.api_prefix)
     # Admin first: /reports/admin/... must be matched before /reports/{id},
