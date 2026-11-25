@@ -100,6 +100,11 @@ LIVE_READ_SECONDS = 6.0
 MAX_TEAMS_SHOWN = 3
 #: Reading one team's tasks before a reply waits at most this long.
 TEAM_READ_SECONDS = 15.0
+#: A team's manager is treated as the organisation roles are: tasks mean the
+#: team's, and the morning team brief comes (the user, 2026-11-25: "make the
+#: managers same access as the super users"). A team's lead is not: they
+#: hold tasks themselves, so theirs come first (Jasna, 2026-11-18).
+TEAM_FIRST_ROLES: frozenset[str] = frozenset({"team_manager"})
 #: Who is in a team and who of them is away are read again after this long.
 TEAM_PEOPLE_SECONDS = 600.0
 #: A numbered ask is what a reply refers to for this long.
@@ -163,9 +168,10 @@ class Chat:
     #: team, a team's lead or manager theirs. For them "any tasks?" means the
     #: team's (the user, 2026-11-18).
     oversees: list[tuple[uuid.UUID, str]] = field(default_factory=list)
-    #: Whether "any tasks?" means the team's: an organisation role (super
-    #: admin, CEO, manager). A team's lead is a member who holds tasks too
-    #: (Jasna): theirs first, the team's when they ask about it.
+    #: Whether "any tasks?" means the team's, and they get the morning team
+    #: brief: an organisation role (super admin, CEO, manager) or a team's
+    #: manager (``TEAM_FIRST_ROLES``). A team's lead is a member who holds
+    #: tasks too (Jasna): theirs first, the team's when they ask about it.
     team_first: bool = False
     #: Their name in Teams, for what to call them when the page names none.
     display_name: str | None = None
@@ -710,9 +716,9 @@ class ITSupportWorker:
                         ) -> tuple[list[tuple[uuid.UUID, str]], bool]:
         """The teams whose tasks they may see, as the team task board decides
         (``oversight.GLOBAL_OVERSIGHT`` / ``TEAM_OVERSIGHT``), and whether
-        their questions about tasks mean the team's (an organisation role
-        only). An organisation role covers the follow-up's watched team
-        (Presale) and their own."""
+        their questions about tasks mean the team's (an organisation role or
+        a team's manager: ``TEAM_FIRST_ROLES``). An organisation role covers
+        the follow-up's watched team (Presale) and their own."""
         from app.followups import service as fu
         from app.proposals.oversight import GLOBAL_OVERSIGHT, TEAM_OVERSIGHT
         from app.roles.service import global_role_keys
@@ -728,9 +734,14 @@ class ITSupportWorker:
                 out.append((team.id, team.name))
             out += [(tid, name) for tid, name in rows if tid != watched]
             return out, True
-        return [(tid, name) for tid, name in rows
-                if await team_role_keys(session, team_id=tid, user_id=user_id) & TEAM_OVERSIGHT
-                ], False
+        mine: list[tuple[uuid.UUID, str]] = []
+        first = False
+        for tid, name in rows:
+            held = await team_role_keys(session, team_id=tid, user_id=user_id)
+            if held & TEAM_OVERSIGHT:
+                mine.append((tid, name))
+                first = first or bool(held & TEAM_FIRST_ROLES)
+        return mine, first
 
     async def _team_view(self, chat: Chat) -> str:
         """The tasks of the teams they oversee, as the list has them now

@@ -14,7 +14,7 @@ Rules write every message (no model): they are lists and facts, and must be
 exact. The jobs:
 
 * ``daily_asks`` — the status reminder's and the follow-up's questions;
-* ``team_briefs`` — for a super admin or manager, the team's tasks due today;
+* ``team_briefs`` — for a super admin, manager or team manager, the team's tasks due today;
 * ``bcd_asks`` — a placeholder BCD, with the link to fix it on the list;
 * ``work_changes`` — a new task assigned, a BCD moved (from the task reads);
 * ``approval_pings`` — a costing approved, rejected or sent back;
@@ -169,7 +169,7 @@ async def daily_asks(w: ITSupportWorker, chats: list[Chat]) -> None:
                    html_body=asks.html_message(kind, chat.first_name, found, now, risks=noted))
 
 
-# ── the team's day, for a super admin or manager ───────────────────────
+# ── the team's day, for a super admin, manager or team manager ─────────
 
 
 async def team_briefs(w: ITSupportWorker, chats: list[Chat]) -> None:

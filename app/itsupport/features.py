@@ -49,10 +49,11 @@ CATALOGUE: Final[tuple[Feature, ...]] = (
     Feature("reason_tags", "Reason tags",
             "Each late-task reason is tagged (supplier, customer, approval, workload, portal) "
             "by rules, and the daily report counts them.", "Status and daily asks", True),
-    Feature("team_brief", "Team's day, for super admins",
-            "At the morning brief's time, a super admin or manager gets the team's tasks due "
-            "today (holder, BCD, status, who's away) and what's past its BCD and still open, "
-            "numbered, instead of a count.", "Status and daily asks", False, sends=True),
+    Feature("team_brief", "Team's day, for super admins and managers",
+            "At the morning brief's time, a super admin, manager or team manager gets the "
+            "team's tasks due today (holder, BCD, status, who's away) and what's past its BCD "
+            "and still open, numbered, instead of a count.", "Status and daily asks", False,
+            sends=True),
     Feature("connect_people", "Connect with a teammate",
             "Someone who oversees a team can ask IT Support to message a teammate about a "
             "task (after their yes; the answer comes back to them) or get a Teams call link.",
