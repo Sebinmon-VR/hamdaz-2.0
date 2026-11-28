@@ -1,9 +1,11 @@
-"""A local preview of the website's Our People chart, from HR's DRAFT in the ERP (nothing is published).
+"""A local preview of the website's Our People chart, from HR's DRAFT in the ERP.
+
+Nothing is published.
 
 Serves, on this computer only (http://127.0.0.1:8790):
 
-* ``GET /careers/people`` — the draft, in the shape the website reads: exactly what Publish would put
-  out (the same checks: only faces marked for the website, leavers left off).
+* ``GET /careers/people`` — the draft, in the shape the website reads: exactly what Publish
+  would put out (the same checks: only faces marked for the website, leavers left off).
 * ``GET /careers/people/photos/<person id>.webp`` — that person's current cut-out.
 
 Read-only: it never writes to the database. Point a local build of the website at it:
@@ -36,9 +38,9 @@ for env in (REPO / ".env", REPO.parent / "hamdaz-2.0" / ".env"):
         break
 sys.path.insert(0, str(REPO))
 
-import app  # noqa: E402,F401  (the Windows event loop the async database driver needs)
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
+import app  # noqa: E402,F401  (the Windows event loop the async database driver needs)
 from app.core.db import get_session_factory, init_engine  # noqa: E402
 from app.hr import org  # noqa: E402
 from app.models.org import OrgPosition  # noqa: E402
@@ -82,14 +84,18 @@ async def draft(session: AsyncSession) -> dict[str, Any]:
                 "key": f"p{i}",
                 "name": p.name,
                 "title": p.title,
-                "team": None if p.position == OrgPosition.MD else team_key.get(p.team_id),  # type: ignore[arg-type]
+                "team": None
+                if p.position == OrgPosition.MD
+                else team_key.get(p.team_id),  # type: ignore[arg-type]
                 "level": org.WEBSITE_LEVEL[p.position],
                 "office": org.WEBSITE_OFFICE[p.office],
                 "colour": p.colour,
                 "bio": p.bio or "",
                 "skills": list(p.skills or []),
                 "linkedin": p.linkedin_url,
-                "photo": f"{BASE}/careers/people/photos/{p.id}.webp?v={p.photo_version}" if p.has_photo else None,
+                "photo": f"{BASE}/careers/people/photos/{p.id}.webp?v={p.photo_version}"
+                if p.has_photo
+                else None,
             }
             for i, p in enumerate(r.people, start=1)
         ],
@@ -124,7 +130,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        print(f"  {self.command} {self.path.split('?', 1)[0]} -> {args[1] if len(args) > 1 else ''}", flush=True)
+        status = args[1] if len(args) > 1 else ''
+        print(f"  {self.command} {self.path.split('?', 1)[0]} -> {status}", flush=True)
 
 
 if __name__ == "__main__":
