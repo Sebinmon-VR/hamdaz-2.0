@@ -96,6 +96,7 @@ from app.models.payroll import (
 )
 from app.models.employment import EmployeeExit, EmploymentEvent, ExitKind
 from app.models.hr_calendar import CalendarKind, HrCalendarEntry, HrCalendarSeen, Office
+from app.models.org import OrgPerson, OrgPublication, OrgPublishedPhoto, OrgTeam
 from app.models.enquiry import EnquiryAnalysis, EnquiryDocument, EnquiryLine
 from app.models.hr import (
     CLOSED_STAGES,
@@ -162,6 +163,10 @@ __all__ = [
     "MailCategory",
     "MirrorState",
     "Notification",
+    "OrgPerson",
+    "OrgPublication",
+    "OrgPublishedPhoto",
+    "OrgTeam",
     "AgentRun",
     "UserAgent",
     "NotificationKind",
