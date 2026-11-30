@@ -479,6 +479,11 @@ class Settings(BaseSettings):
     quote_check_ai: bool = True
     #: Haiku reads PDFs page by page; a slow answer must not hold up a send.
     quote_check_timeout_seconds: float = 90.0
+    #: The mailbox quote approval mail and verification reports are sent from
+    #: (the user's choice, 2026-11-30: IT Support, not the requester's own).
+    #: The person who sent it is copied and is who a reply goes to. Blank
+    #: sends from IT_SUPPORT_EMAIL.
+    quote_mail_from: str = ""
 
     # ── enquiry analysis ───────────────────────────────────────────────
     #: The Claude model that reads a tender's documents and looks new items up

@@ -1,22 +1,20 @@
 """The second check: the cost sheet against the supplier quotes, before approval.
 
-Two passes, in this order.
-
 **Ours.** Every figure on the cost sheet is worked out again from what the
-quote stores: each line's cost against the supplier's price, its selling
-price against the margin it is meant to carry, its margin against the
-walk-away, its quantity and unit against what the supplier quoted, the
-supplier's own rows against their own total, and the quote's totals and tax.
-Nothing here is trusted because it was saved; each is recomputed.
+quote stores. First the **cost build-up**: each line's cost explained as the
+supplier's price as printed, before tax, plus the charge the lines share,
+plus any of the supplier's other items the line covers — so a cost that is
+the price plus AED 62.50 delivery a unit is explained, not called a mistake.
+Then the selling price against the margin it is meant to carry, the margins
+against the walk-away, quantities and units, the supplier's own rows against
+their total, the exchange rate, and the quote's totals and tax.
 
-**The model's.** Claude Haiku is shown the supplier's own documents — the PDF
-or picture they sent, their email — beside the cost sheet, and asked what the
-supplier actually wrote: each line's price and quantity as printed, and
-anything that changes the cost (freight excluded, a price basis, an expired
-validity, a minimum order). It transcribes; we compare. A price it reads off
-the document that differs from the one the quote was costed at is a mistake
-found by two readers disagreeing, and is said as such. What it notices beyond
-that is advice, never a mistake on its own say-so.
+**The model's.** Claude Haiku reads the supplier's own documents — the PDF or
+picture they sent, their email — and transcribes them whole: every row's
+printed price, every charge, the terms. Our code compares that reading with
+ours row by row, and prices the build-up from the printed figures. Beyond
+that the model is asked to check the whole quote against the documents and
+say what it notices; that is advice, never a mistake on its own say-so.
 
 A **mistake** is a figure that is wrong or a loss; **to check** is something
 an approver should know before deciding; a **note** is for the record. The
@@ -32,11 +30,12 @@ import logging
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import combinations
 from typing import Any, Final
 
 from app.core import llm
 from app.core.config import Settings
-from app.models.comparison import SupplierQuote
+from app.models.comparison import SupplierQuote, SupplierQuoteItem
 from app.models.quoting import DocumentKind, QuoteRequest, QuoteVerification
 from app.models.user import User
 from app.quoting import bidpack
@@ -44,6 +43,7 @@ from app.quoting import report as report_mod
 from app.quoting.report import CostingReport
 from app.quoting.service import (
     _in_our_currency,
+    _part_key,
     _supplier_rows_by_line,
     cost_checks,
     sell_at,
@@ -56,12 +56,19 @@ from app.quoting.service import (
 logger = logging.getLogger("hamdaz.quoting.verification")
 
 ERROR: Final = "error"
+#: A margin gap: nothing is miscalculated, but the margin the approver sees is
+#: not the margin on what the supplier charges, and the cost sheet does not
+#: say why — a charge with no source, a line costed for items its description
+#: does not name. The sender explains it before the quote goes.
+GAP: Final = "gap"
 WARN: Final = "warn"
 INFO: Final = "info"
 
 OK: Final = "ok"
 CHECK: Final = "check"
 PROBLEM: Final = "problem"
+#: The verdict when there are margin gaps and no mistakes.
+MARGIN_GAP: Final = "gap"
 
 #: A check's outcome on the report.
 PASS: Final = "pass"
@@ -79,6 +86,12 @@ _MAX_FILES: Final = 4
 _MAX_FILE_BYTES: Final = 8 * 1024 * 1024
 _SEEN_TYPES: Final = ("application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp")
 _EMAIL_CHARS: Final = 4000
+
+#: A cost explained to within this is explained: a cent, and rounding.
+_EXPLAINED: Final = Decimal("0.02")
+#: The most of the supplier's other rows one line may be found to cover.
+_BUNDLE_MAX: Final = 4
+_BUNDLE_POOL: Final = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +144,14 @@ def _ordered(request: QuoteRequest):
     return sorted(request.items, key=lambda i: i.position or 0)
 
 
+def _number(value: Any) -> Decimal | None:
+    try:
+        number = Decimal(str(value).replace(",", "").strip())
+    except Exception:  # noqa: BLE001 - an unreadable figure is no figure
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
 # ── what the check reads ───────────────────────────────────────────────
 
 
@@ -180,71 +201,646 @@ def fingerprint(request: QuoteRequest) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
-def _figures(request: QuoteRequest, report: CostingReport) -> dict[str, Any]:
-    """The cost sheet as the check read it, for the report printed from it."""
-    rows = _supplier_rows_by_line(request)
+def _used_quotes(request: QuoteRequest) -> list[SupplierQuote]:
+    """The supplier quotes the lines are priced from, the chosen one first."""
+    if request.comparison is None:
+        return []
+    ids = {i.source_supplier_quote_id for i in request.items if i.source_supplier_quote_id}
+    if request.selected_supplier_quote_id:
+        ids.add(request.selected_supplier_quote_id)
+    quotes = [q for q in request.comparison.quotes if q.id in ids]
+    quotes.sort(key=lambda q: q.id != request.selected_supplier_quote_id)
+    return quotes
+
+
+# ── the supplier's prices, read twice ──────────────────────────────────
+
+
+@dataclass(slots=True)
+class Supply:
+    """One of the supplier's rows, priced as the build-up reads it."""
+
+    quote: SupplierQuote
+    row: SupplierQuoteItem
+    #: Their price for one, as our reading stored it.
+    read: Decimal
+    #: Their price for one, before tax, as printed on their document.
+    printed: Decimal
+    #: document: as the second reader saw it; less tax: our reading with the
+    #: tax taken out; as read: our reading, nothing to correct it by.
+    basis: str
+
+
+def _common(values: list[Decimal], tolerance: Decimal) -> tuple[Decimal | None, int]:
+    """The value most of ``values`` sit on, and how many — None under two."""
+    best, count = None, 0
+    for value in values:
+        near = [w for w in values if abs(w - value) <= tolerance]
+        if len(near) > count:
+            best, count = sum(near, _ZERO) / len(near), len(near)
+    return (best, count) if count >= 2 else (None, count)
+
+
+def _tax_rates(request: QuoteRequest) -> set[Decimal]:
+    rates = {Decimal("0.05")}
+    if request.tax_percentage and request.tax_percentage > 0:
+        rates.add(request.tax_percentage / Decimal(100))
+    return rates
+
+
+def _tax_in_rows(request: QuoteRequest, quote: SupplierQuote) -> Decimal | None:
+    """The tax our reading left in the supplier's rows, as a fraction.
+
+    Their rows add up to their own total plus exactly the tax when the reader
+    took the amounts with tax as the prices: their total says what the goods
+    are, the rows say what was read (QT-001948: 36,617.07 against 34,873.41)."""
+    if not quote.quoted_total or quote.quoted_total <= 0 or not quote.items:
+        return None
+    rows = sum(
+        (
+            r.line_total if r.line_total is not None
+            else (r.quantity or _ZERO) * (r.unit_price or _ZERO)
+            for r in quote.items
+        ),
+        _ZERO,
+    )
+    for rate in sorted(_tax_rates(request)):
+        expected = quote.quoted_total * (1 + rate)
+        if abs(rows - expected) <= max(Decimal(1), rows * Decimal("0.0005")):
+            return rate
+    return None
+
+
+def _doc_for(reading: dict[str, Any] | None, quote: SupplierQuote, count: int) -> dict | None:
+    """The second reader's transcription of this supplier's document."""
+    docs = [d for d in (reading or {}).get("documents") or [] if isinstance(d, dict)]
+    if not docs:
+        return None
+    if len(docs) == 1 and count == 1:
+        return docs[0]
+    ours = _part_key(quote.supplier_name)[:10]
+    for doc in docs:
+        theirs = _part_key(str(doc.get("supplier") or ""))
+        if ours and theirs and (ours in theirs or theirs[:10] in _part_key(quote.supplier_name)):
+            return doc
+    return None
+
+
+def _match(doc: dict, rows: list[SupplierQuoteItem]) -> tuple[dict[Any, dict], list[dict]]:
+    """Each of our rows with the second reader's row for it — by part number,
+    then by description, then by order when there are as many of each — and
+    the document's rows nobody matched."""
+    theirs = [r for r in doc.get("rows") or [] if isinstance(r, dict)]
+    out: dict[Any, dict] = {}
+    left = list(theirs)
+    for row in rows:
+        key = _part_key(row.part_number)
+        pick = None
+        if len(key) >= 4:
+            pick = next(
+                (
+                    d for d in left
+                    if key == _part_key(str(d.get("part_number") or ""))
+                    or key in _part_key(str(d.get("description") or ""))
+                ),
+                None,
+            )
+        if pick is None:
+            words = _part_key((row.description or "")[:40])[:20]
+            pick = next(
+                (
+                    d for d in left
+                    if words and words == _part_key(str(d.get("description") or ""))[:20]
+                ),
+                None,
+            )
+        if pick is not None:
+            out[row.id] = pick
+            left.remove(pick)
+    if not out and len(theirs) == len(rows):
+        out = {row.id: d for row, d in zip(rows, theirs, strict=True)}
+        left = []
+    return out, left
+
+
+def resolve(
+    request: QuoteRequest, reading: dict[str, Any] | None
+) -> tuple[dict[Any, Supply], list[Finding], list[dict[str, Any]]]:
+    """Every supplier row the lines are priced from, at its printed price.
+
+    Two readings of the supplier's document: ours, taken when it was
+    uploaded, and the second reader's now. Where they agree, that is the
+    price. Where ours is the printed price plus the tax on every row, ours
+    took the amounts with tax: the printed price is used and the reading is
+    called out. Where they disagree otherwise, ours stands and both are shown.
+    Without a second reading, rows that add up to their total plus the tax
+    are corrected by the tax alone.
+    """
+    used = _used_quotes(request)
+    supply: dict[Any, Supply] = {}
+    findings: list[Finding] = []
+    documents: list[dict[str, Any]] = []
+    for quote in used:
+        rows = sorted(quote.items, key=lambda r: r.position or 0)
+        cur = (quote.currency or "").upper()
+        doc = _doc_for(reading, quote, len(used))
+        seen: dict[Any, dict] = {}
+        missing: list[dict] = []
+        doc_tax: Decimal | None = None
+        if doc is not None:
+            seen, missing = _match(doc, rows)
+            sub, tax = _number(doc.get("subtotal")), _number(doc.get("tax"))
+            doc_tax = (
+                tax / sub if sub and tax
+                else (request.tax_percentage or Decimal(5)) / Decimal(100)
+            )
+        with_tax = bool(doc is not None and doc.get("unit_prices_include_tax"))
+
+        def printed_of(d: dict | None, doc_tax=doc_tax, with_tax=with_tax) -> Decimal | None:
+            price = _number((d or {}).get("unit_price"))
+            if price is not None and with_tax and doc_tax:
+                price = (price / (1 + doc_tax)).quantize(_CENT, rounding=ROUND_HALF_UP)
+            return price
+
+        ratios = [
+            r.unit_price / p
+            for r in rows
+            if r.unit_price and (p := printed_of(seen.get(r.id))) is not None
+        ]
+        ratio, _ = _common(ratios, Decimal("0.002"))
+        if ratio is None and len(ratios) == 1:
+            ratio = ratios[0]
+        reading_tax = next(
+            (
+                t for t in sorted(_tax_rates(request))
+                if ratio is not None and abs(ratio - (1 + t)) <= Decimal("0.002")
+            ),
+            None,
+        )
+        stated_tax = _tax_in_rows(request, quote)
+
+        table: list[dict[str, Any]] = []
+        differ: list[str] = []
+        for n, row in enumerate(rows, 1):
+            read = row.unit_price or _ZERO
+            seen_price = printed_of(seen.get(row.id))
+            if seen_price is not None and not _differs(read, seen_price):
+                printed, basis, status = read, "document", "agrees"
+            elif (
+                seen_price is not None
+                and reading_tax is not None
+                and not _differs(read, seen_price * (1 + reading_tax))
+            ):
+                printed, basis, status = seen_price, "document", "read with tax"
+            elif seen_price is not None:
+                printed, basis, status = read, "as read", "differs"
+                differ.append(
+                    f"row {n} ({row.part_number or (row.description or '')[:30]}): we read "
+                    f"{cur} {_n(read)}, their document shows {_n(seen_price)}"
+                )
+            elif stated_tax is not None:
+                printed = (read / (1 + stated_tax)).quantize(_CENT, rounding=ROUND_HALF_UP)
+                basis, status = "less tax", "read with tax"
+            else:
+                printed, basis = read, "as read"
+                status = "not on the document" if doc is not None else ""
+            supply[row.id] = Supply(quote, row, read, printed, basis)
+            table.append({
+                "row": n,
+                "part": row.part_number,
+                "description": (row.description or "")[:160],
+                "quantity": str(row.quantity or _ZERO),
+                "unit": row.unit,
+                "read": str(read),
+                "printed": str(printed),
+                "seen": str(seen_price) if seen_price is not None else None,
+                "status": status,
+            })
+
+        tax_found = reading_tax if reading_tax is not None else stated_tax
+        taxed = [t for t in table if t["status"] == "read with tax"]
+        if taxed and tax_found is not None:
+            example = taxed[0]
+            findings.append(Finding(
+                INFO, "Supplier's prices were read with VAT in them",
+                f"Our reading of {quote.supplier_name}'s quote has {_pct(tax_found * 100)} tax "
+                f"in its prices ({cur} {_n(Decimal(example['read']))} for the printed "
+                f"{_n(Decimal(example['printed']))}). The build-up uses the printed prices. "
+                f"Correct the supplier quote's rows so the comparison shows them too.",
+                source="ai" if doc is not None else "system",
+            ))
+        for text in differ:
+            findings.append(Finding(
+                WARN, "Two readings of the supplier's price differ",
+                f"{quote.supplier_name}, {text}. Open their quote: the build-up uses our "
+                f"reading until it is corrected.", source="ai",
+            ))
+        for d in missing[:8]:
+            findings.append(Finding(
+                INFO, "On the supplier's document, not in our reading",
+                f"{quote.supplier_name}: {d.get('part_number') or ''} "
+                f"{str(d.get('description') or '')[:80]} — {_qty(_number(d.get('quantity')))} "
+                f"at {cur} {_n(_number(d.get('unit_price')))}.".replace("  ", " "),
+                source="ai",
+            ))
+        charges = [
+            {"label": str(c.get("label") or "Charge")[:80], "amount": str(amount)}
+            for c in (doc or {}).get("charges") or []
+            if isinstance(c, dict) and (amount := _number(c.get("amount"))) is not None
+        ]
+        documents.append({
+            "supplier": quote.supplier_name,
+            "currency": cur,
+            "tax_in_reading": str(tax_found * 100) if tax_found is not None and taxed else None,
+            "read_twice": doc is not None,
+            "rows": table,
+            "charges": charges,
+            "terms": {
+                key: str((doc or {}).get(key) or getattr(quote, attr, None) or "")[:200]
+                for key, attr in (
+                    ("validity", "validity"),
+                    ("delivery", "delivery_time"),
+                    ("payment", "payment_terms"),
+                    ("incoterms", "incoterms"),
+                )
+            },
+            "total": str(quote.quoted_total) if quote.quoted_total is not None else None,
+        })
+    return supply, findings, documents
+
+
+# ── the cost build-up ──────────────────────────────────────────────────
+#
+# A line's cost is rarely the supplier's price as it stands. Somebody adds a
+# charge on top — delivery, handling, AED 62.50 a unit on every line — or
+# folds three of the supplier's items into the one line the customer asked
+# for. Comparing the cost with the price alone calls every such line a
+# mistake (QT-001948, 30 Nov 2026: four "mistakes", none of them one). So the
+# cost is explained first, and only what is left over is said to be wrong.
+
+
+def _each(request: QuoteRequest, item, supply: Supply) -> Decimal | None:
+    """The supplier's printed price for one of the line's units, in the
+    quote's currency."""
+    converted = _in_our_currency(request, supply.quote, supply.printed)
+    if converted is None:
+        return None
+    factor = item.units_per_supplier_unit
+    if factor is not None and factor > 0 and factor != 1:
+        converted = converted / factor
+    return converted
+
+
+def _bundle(target: Decimal, pool: list[tuple[Supply, Decimal]]) -> list[tuple[Supply, Decimal]]:
+    """The fewest of the supplier's other rows whose prices make ``target``."""
+    pool = pool[:_BUNDLE_POOL]
+    tolerance = max(Decimal("0.03"), abs(target) * Decimal("0.001"))
+    for size in range(1, min(_BUNDLE_MAX, len(pool)) + 1):
+        for combo in combinations(pool, size):
+            if abs(sum((price for _, price in combo), _ZERO) - target) <= tolerance:
+                return list(combo)
+    return []
+
+
+def _basis(supply: Supply) -> str:
+    return {
+        "document": "as printed on their quote",
+        "less tax": "their price before tax",
+    }.get(supply.basis, "as we read their quote")
+
+
+def build_up(  # noqa: C901 - one pass over the lines, in the order it is explained
+    request: QuoteRequest,
+    report: CostingReport,
+    supply: dict[Any, Supply],
+    documents: list[dict[str, Any]],
+    findings: list[Finding],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Each line's cost, explained, and its margin both ways: (lines, totals).
+    Findings are appended to ``findings``."""
+    cur = (request.currency or "AED").upper()
+    items = _ordered(request)
+    pairs = _supplier_rows_by_line(request)
+    pack = bidpack.build(request)
+    landed = {id(i): line for i, line in zip(items, pack.landed.lines, strict=False)}
     margins = {line.position: line for line in report.lines}
-    lines = []
-    for position, item in enumerate(_ordered(request), 1):
-        found = rows.get(id(item))
-        row, quote = (found[1], found[2]) if found else (None, None)
-        theirs = margins.get(position)
+
+    own: dict[int, tuple[Supply, Decimal]] = {}
+    for n, item in enumerate(items, 1):
+        found = pairs.get(id(item))
+        if found is not None and found[1].id in supply:
+            each = _each(request, item, supply[found[1].id])
+            if each is not None:
+                own[n] = (supply[found[1].id], each)
+    taken = {s.row.id for s, _ in own.values()}
+
+    # The charge the lines share: the same amount a unit on each, or the same
+    # share of the price. Whichever explains more of the lines.
+    costs = {
+        n: items[n - 1].cost_rate
+        for n in own
+        if items[n - 1].cost_rate is not None and items[n - 1].cost_rate > 0 and own[n][1] > 0
+    }
+    amount, by_amount = _common([costs[n] - own[n][1] for n in costs], _EXPLAINED)
+    ratio, by_ratio = _common([costs[n] / own[n][1] for n in costs], Decimal("0.0005"))
+    if amount is not None and abs(amount) <= _EXPLAINED:
+        amount, by_amount = None, 0
+    if ratio is not None and abs(ratio - 1) <= Decimal("0.0005"):
+        ratio, by_ratio = None, 0
+    mode = "none"
+    if amount is not None and by_amount >= by_ratio:
+        mode, amount = "amount", amount.quantize(_CENT, rounding=ROUND_HALF_UP)
+    elif ratio is not None:
+        mode = "percent"
+    charge_text = (
+        f"{cur} {_n(amount)} a unit" if mode == "amount"
+        else f"{_pct(((ratio or Decimal(1)) - 1) * 100)} of the price" if mode == "percent"
+        else ""
+    )
+
+    def expected(supplier_each: Decimal) -> Decimal:
+        if mode == "amount":
+            return supplier_each + amount
+        if mode == "percent":
+            return supplier_each * ratio
+        return supplier_each
+
+    def residual_of(cost: Decimal, supplier_each: Decimal) -> Decimal:
+        if mode == "amount":
+            return cost - amount - supplier_each
+        if mode == "percent":
+            return cost / ratio - supplier_each
+        return cost - supplier_each
+
+    lines: list[dict[str, Any]] = []
+    charged_units = _ZERO
+    charge_total = _ZERO
+    for n, item in enumerate(items, 1):
+        cost = item.cost_rate if item.cost_rate is not None and item.cost_rate > 0 else None
+        qty = item.quantity or _ZERO
+        rate = item.rate or _ZERO
+        mine = own.get(n)
+        parts: list[tuple[Supply, Decimal, str]] = []
+        supplier_each: Decimal | None = None
+        note = ""
+        if mine is not None:
+            parts.append((mine[0], mine[1], "own"))
+            supplier_each = mine[1]
+        if cost is not None and supplier_each is not None and mine is not None:
+            if abs(cost - expected(supplier_each)) > _EXPLAINED:
+                residual = residual_of(cost, supplier_each)
+                if residual > _EXPLAINED:
+                    pool = [
+                        (s, each)
+                        for s in supply.values()
+                        if s.quote.id == mine[0].quote.id and s.row.id not in taken
+                        and (each := _each(request, item, s)) is not None
+                    ]
+                    found = _bundle(residual, pool)
+                    if found:
+                        for s, each in found:
+                            parts.append((s, each, "bundle"))
+                            taken.add(s.row.id)
+                        supplier_each += sum((each for _, each in found), _ZERO)
+                        named = _part_key(
+                            f"{item.item_code or ''} {item.name or ''} {item.description or ''}"
+                        )
+                        unnamed = [
+                            s for s, _ in found
+                            if not (
+                                len(key := _part_key(s.row.part_number)) >= 4 and key in named
+                            )
+                        ]
+                        listed = " + ".join(
+                            f"{s.row.part_number or (s.row.description or '')[:30]} {_n(each)}"
+                            for s, each, _ in parts
+                        )
+                        if unnamed:
+                            shown = margins.get(n)
+                            alone = (
+                                (item.rate - mine[1]) / item.rate * 100
+                                if item.rate and item.rate > 0 else None
+                            )
+                            findings.append(Finding(
+                                GAP, "One line, several supplier items",
+                                f"Line {n} ({item.name}) is sold as one item but costed for "
+                                f"{len(parts)} of {mine[0].quote.supplier_name}'s: {listed} = "
+                                f"{_n(supplier_each)} a unit. The description doesn't name "
+                                + ", ".join(
+                                    s.row.part_number or (s.row.description or "")[:30]
+                                    for s in unnamed
+                                )
+                                + ". Margin shown "
+                                f"{_pct(shown.margin_percent if shown else None)}; on "
+                                f"{mine[0].row.part_number or 'its own item'} alone it would be "
+                                f"{_pct(alone.quantize(_CENT) if alone is not None else None)}. "
+                                f"Name every item in the description, or take the others out "
+                                f"of the cost.", n,
+                            ))
+                        else:
+                            findings.append(Finding(
+                                INFO, "One line covers several supplier items",
+                                f"Line {n} ({item.name}) is costed for {len(parts)} of "
+                                f"{mine[0].quote.supplier_name}'s items together: {listed} = "
+                                f"{_n(supplier_each)} a unit.", n,
+                            ))
+            gap = cost - expected(supplier_each)
+            if abs(gap) <= _EXPLAINED:
+                if mode != "none" and abs(cost - supplier_each) > _EXPLAINED:
+                    note = f"+ {charge_text}"
+                    charged_units += qty
+                    charge_total += (cost - supplier_each) * qty
+            elif cost < supplier_each - _EXPLAINED:
+                findings.append(Finding(
+                    ERROR, "Costed below the supplier's price",
+                    f"Line {n} ({item.name}) is costed at {cur} {_n(cost)} a unit, but "
+                    f"{mine[0].quote.supplier_name} prices it at {_n(supplier_each)} "
+                    f"({_basis(mine[0])}). The margin is overstated by "
+                    f"{cur} {_n((supplier_each - cost) * qty)}.", n,
+                ))
+                note = "below the supplier's price"
+            elif gap > 0:
+                shown = margins.get(n)
+                real = (
+                    (item.rate - supplier_each) / item.rate * 100
+                    if item.rate and item.rate > 0 else None
+                )
+                findings.append(Finding(
+                    GAP, "Cost above the supplier's price, not explained",
+                    f"Line {n} ({item.name}) costs {cur} {_n(cost)} a unit: the supplier's "
+                    f"{_n(supplier_each)}{f' plus {charge_text}' if mode != 'none' else ''} "
+                    f"leaves {_n(gap)} a unit ({cur} {_n(gap * qty)} in all) with no source. "
+                    f"Margin shown {_pct(shown.margin_percent if shown else None)}; on the "
+                    f"supplier's price {_pct(real.quantize(_CENT) if real is not None else None)}"
+                    f". Say what it is, or put it on the Landed cost tab.",
+                    n,
+                ))
+                note = "over the price, unexplained"
+            else:
+                findings.append(Finding(
+                    WARN, "Carries less of the charge than the other lines",
+                    f"Line {n} ({item.name}) costs {cur} {_n(cost)} a unit: the supplier's "
+                    f"{_n(supplier_each)} plus {charge_text} would be "
+                    f"{_n(expected(supplier_each))}.", n,
+                ))
+                note = "less of the charge than the rest"
+
+        line_landed = landed.get(id(item))
+        landed_each = (
+            line_landed.each if line_landed is not None and line_landed.each is not None
+            else cost
+        )
+        report_line = margins.get(n)
+        before = (
+            (rate - supplier_each) / rate * Decimal(100)
+            if supplier_each is not None and rate > 0 else None
+        )
         lines.append({
-            "line": position,
-            "part": item.item_code or (row.part_number if row else None),
+            "line": n,
+            "part": item.item_code or (mine[0].row.part_number if mine else None),
             "name": item.name,
-            "quantity": str(item.quantity or _ZERO),
+            "quantity": str(qty),
             "unit": item.unit,
-            "supplier": quote.supplier_name if quote else None,
-            "supplier_price": str(row.unit_price) if row else None,
-            "supplier_quantity": str(row.quantity) if row else None,
-            "supplier_unit": row.unit if row else None,
-            "supplier_currency": (quote.currency or "").upper() if quote else None,
-            "cost": str(item.cost_rate) if item.cost_rate is not None else None,
-            "landed": str(theirs.landed.amount) if theirs and theirs.landed else None,
-            "rate": str(item.rate or _ZERO),
+            "supplier": mine[0].quote.supplier_name if mine else None,
+            "supplier_currency": (mine[0].quote.currency or "").upper() if mine else None,
+            "supplier_items": [
+                {
+                    "part": s.row.part_number,
+                    "description": (s.row.description or "")[:120],
+                    "printed": str(s.printed),
+                    "each": str(each.quantize(Decimal("0.0001"))),
+                    "basis": s.basis,
+                    "role": role,
+                }
+                for s, each, role in parts
+            ],
+            "supplier_each": (
+                str(supplier_each.quantize(Decimal("0.0001")))
+                if supplier_each is not None else None
+            ),
+            "charge_each": (
+                str((cost - supplier_each).quantize(Decimal("0.0001")))
+                if cost is not None and supplier_each is not None else None
+            ),
+            "charge_note": note,
+            "cost": str(cost) if cost is not None else None,
+            "landed": str(_money(landed_each)) if landed_each is not None else None,
+            "rate": str(rate),
             "total": str(_money(item.line_total)),
+            "margin_each": str(_money(rate - landed_each)) if landed_each is not None else None,
+            "margin_total": (
+                str(report_line.margin.amount)
+                if report_line is not None and report_line.margin is not None else None
+            ),
             "margin_percent": (
-                str(theirs.margin_percent)
-                if theirs and theirs.margin_percent is not None
-                else None
+                str(report_line.margin_percent)
+                if report_line is not None and report_line.margin_percent is not None else None
+            ),
+            "before_charges_percent": str(before.quantize(_CENT)) if before is not None else None,
+            "before_charges_total": (
+                str(_money((rate - supplier_each) * qty - (item.discount or _ZERO)))
+                if supplier_each is not None else None
             ),
             "status": OK,
         })
-    return {
-        "reference": report.reference,
-        "title": report.title,
-        "customer": report.customer.name,
-        "currency": report.currency,
-        "target_margin": (
-            str(request.target_markup_percent)
-            if request.target_markup_percent is not None
-            else None
+
+    goods_costed = sum(
+        ((i.cost_rate or _ZERO) * (i.quantity or _ZERO) for i in items if i.cost_rate), _ZERO
+    )
+    landed_other = report.landed_total.amount - _money(goods_costed)
+    with_price = [line for line in lines if line["supplier_each"] is not None]
+    supplier_goods = sum(
+        (Decimal(line["supplier_each"]) * Decimal(line["quantity"]) for line in with_price),
+        _ZERO,
+    )
+    every_line = bool(with_price) and all(
+        line["supplier_each"] is not None for line in lines if line["cost"]
+    )
+    sale = report.quoted_price.amount
+    totals = {
+        "sale": str(sale),
+        "supplier_goods": str(_money(supplier_goods)) if every_line else None,
+        "charges_in_cost": str(_money(goods_costed - supplier_goods)) if every_line else None,
+        "charge": charge_text or None,
+        "goods_costed": str(_money(goods_costed)),
+        "landed_other": str(_money(landed_other)),
+        "before_charges": str(_money(sale - supplier_goods)) if every_line else None,
+        "before_charges_percent": (
+            str(((sale - supplier_goods) / sale * 100).quantize(_CENT))
+            if every_line and sale > 0 else None
         ),
-        "walk_away": str(report.walk_away_margin_percent),
-        "fx_rate": str(request.fx_rate) if request.fx_rate else None,
-        "supplier_currency": request.supplier_currency,
-        "sub_total": str(report.sub_total.amount),
-        "tax_label": report.tax_label,
-        "tax": str(report.tax_total.amount),
-        "total": str(report.total_incl_tax.amount),
-        "landed": str(report.landed_total.amount),
-        "margin": str(report.gross_margin.amount),
-        "margin_percent": (
-            str(report.gross_margin_percent) if report.gross_margin_percent is not None else None
-        ),
-        "suppliers": [s.name for s in report.suppliers if s.name] or (
-            [report.supplier.name] if report.supplier.name else []
-        ),
-        "lines": lines,
     }
+    # The charge, said once: what it comes to, and whether anybody can see it.
+    if mode != "none" and charged_units > 0:
+        on_documents = [c for d in documents for c in d["charges"]]
+        doc_total = sum((Decimal(c["amount"]) for c in on_documents), _ZERO)
+        read_twice = any(d["read_twice"] for d in documents)
+        spread = f"{cur} {_n(charge_total)} over {_qty(charged_units)} units"
+        if doc_total and abs(doc_total - charge_total) <= max(Decimal(1), charge_total / 100):
+            labels = ", ".join(c["label"] for c in on_documents)
+            findings.append(Finding(
+                INFO, "Charge added to the costs",
+                f"Each line's cost is the supplier's price plus {charge_text} — {spread}. "
+                f"That is the supplier's own {labels} ({cur} {_n(doc_total)}), spread over "
+                f"the units.",
+            ))
+        else:
+            twice = (
+                landed_other > _EXPLAINED
+                and abs(landed_other - charge_total) <= max(Decimal(1), charge_total / 100)
+            )
+            margin_shown = (
+                f"The margin shown is {_pct(report.gross_margin_percent)} "
+                f"({cur} {_n(report.gross_margin.amount)})"
+            )
+            real = (
+                f"; on the supplier's prices it is "
+                f"{_pct(Decimal(totals['before_charges_percent']))} "
+                f"({cur} {_n(Decimal(totals['before_charges']))})."
+                if totals.get("before_charges") and totals.get("before_charges_percent")
+                else "."
+            )
+            findings.append(Finding(
+                GAP, "Charge added to the costs, with no source",
+                f"Each line's cost is the supplier's price plus {charge_text} — {spread}. "
+                + (
+                    "It is not a charge on the supplier's quote. "
+                    if read_twice and not doc_total else ""
+                )
+                + (
+                    f"The Landed cost tab carries {cur} {_n(landed_other)} as well, so it may "
+                    f"be counted twice. "
+                    if twice
+                    else "It is not on the Landed cost tab either. "
+                )
+                + margin_shown + real
+                + " Say what the charge is, or take it out of the costs.",
+            ))
+    owned_quotes = {s.quote.id for s, _ in own.values()}
+    for s in supply.values():
+        if s.row.id in taken or s.quote.id not in owned_quotes:
+            continue
+        findings.append(Finding(
+            INFO, "Supplier item not on the quote",
+            f"{s.quote.supplier_name} also quoted {s.row.part_number or ''} "
+            f"{(s.row.description or '')[:60]} ({_qty(s.row.quantity)} at {_n(s.printed)}); "
+            f"no line costs it.".replace("  ", " "),
+        ))
+
+    return lines, totals
 
 
 # ── our recalculation ──────────────────────────────────────────────────
 
 
-def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Check], list[Finding]]:
-    """Every figure worked out again. See the module docstring for the order."""
+def analyse(  # noqa: C901 - the checks, in the order the report lists them
+    request: QuoteRequest,
+    report: CostingReport,
+    reading: dict[str, Any] | None = None,
+) -> tuple[list[Check], list[Finding], dict[str, Any]]:
+    """Every figure worked out again: (checks, findings, figures). ``reading``
+    is the second reader's transcription of the supplier documents, when
+    there is one."""
     cur = (request.currency or "AED").upper()
     findings: list[Finding] = []
     checks: list[Check] = []
@@ -268,21 +864,30 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
     checks.append(_check("lines", "Every line has a price and a quantity", findings[before:],
                          f"{len(items)} line(s) read."))
 
-    # 2. The cost is what the supplier quoted.
+    # 2. The supplier's prices, read twice where the second reader read them.
     before = len(findings)
-    costed = 0
+    supply, read_findings, documents = resolve(request, reading)
+    findings.extend(read_findings)
+    read_twice = any(d["read_twice"] for d in documents)
+    read_found = findings[before:]
+    checks.append(_check(
+        "reading", "Our reading of the supplier's quote matches their document",
+        read_found if read_twice or any(f.severity != INFO for f in read_found) else [],
+        "Every row read again by Claude Haiku from the supplier's own document, and compared "
+        "by our code." if read_twice
+        else "Not read a second time: the supplier's document file isn't attached, or the AI "
+        "review is off. Checked against their own total instead.",
+        skipped=not read_twice,
+    ))
+
+    # 3. Each cost is the supplier's price plus its charges.
+    before = len(findings)
+    lines, totals = build_up(request, report, supply, documents, findings)
+    owned = {line["line"] for line in lines if line["supplier_each"] is not None}
     for check in cost_checks(request):
-        if check.offers:
-            quoted = "; ".join(
-                f"{who} quoted {theirs} {_n(unit)} = {cur} {_n(converted)}"
-                for who, unit, theirs, converted in check.offers
-            )
-            findings.append(Finding(
-                ERROR, "Cost differs from the supplier's price",
-                f"Line {check.position} ({check.name}) is costed at {cur} {_n(check.cost)}, "
-                f"but {quoted}.", check.position,
-            ))
-        else:
+        if check.position in owned:
+            continue  # explained, or called out, by the build-up
+        if not check.offers:
             findings.append(Finding(
                 WARN, "Cost not on any supplier quote",
                 f"Line {check.position} ({check.name}) is costed at {cur} {_n(check.cost)}, "
@@ -290,18 +895,20 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
                 check.position,
             ))
     for n, item in enumerate(items, 1):
-        if item.cost_rate is not None and item.cost_rate > 0:
-            costed += 1
-        elif (item.rate or _ZERO) > 0:
+        if (item.cost_rate is None or item.cost_rate <= 0) and (item.rate or _ZERO) > 0:
             findings.append(Finding(
                 WARN, "No cost on the line",
                 f"Line {n} ({item.name}) has no supplier cost, so its margin is unknown "
                 f"and the quote's margin is overstated.", n,
             ))
-    checks.append(_check("cost", "Each cost matches the supplier's price", findings[before:],
-                         f"{costed} costed line(s) compared with the supplier quotes."))
+    checks.append(_check(
+        "cost", "Each cost is the supplier's price plus its charges", findings[before:],
+        f"{len(owned)} line(s) built up from the supplier's printed prices"
+        + (f", with {totals['charge']} added" if totals.get("charge") else "")
+        + ".",
+    ))
 
-    # 3. The selling price carries the margin it is meant to.
+    # 4. The selling price carries the margin it is meant to.
     before = len(findings)
     if margin is not None and margin < Decimal(100):
         step = sell_step(cur)
@@ -334,11 +941,9 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
     checks.append(_check("price", "Selling prices carry the target margin", findings[before:],
                          detail, skipped=margin is None))
 
-    # 4. No line, and not the quote, below the walk-away. A quote priced at a
-    # target under the walk-away has every line under it: that is one fact
-    # about the quote, said once, and a policy rather than a mistake. A line
-    # is called out on its own only when it is thinner than the quote it is
-    # in — priced by hand below the rest — or sold at a loss.
+    # 5. No line, and not the quote, at a loss; none thinner than the rest.
+    # A quote priced at a target under the walk-away has every line under it:
+    # that is one fact about the quote, said once, and a policy, not a mistake.
     before = len(findings)
     total_margin = report.gross_margin_percent
     floor = margin if margin is not None else walk_away
@@ -385,11 +990,10 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
         ),
     ))
 
-    # 5. Quantities and units as the supplier quoted them.
+    # 6. Quantities and units as the supplier quoted them.
     before = len(findings)
     for text in unit_warnings(request):
-        n = _line_of(text)
-        findings.append(Finding(WARN, "Unit or minimum order", text, n))
+        findings.append(Finding(WARN, "Unit or minimum order", text, _line_of(text)))
     warned = {f.line for f in findings[before:]}
     for n, item in enumerate(items, 1):
         found = rows.get(id(item))
@@ -417,11 +1021,11 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
     checks.append(_check("quantity", "Quantities and units match the supplier's",
                          findings[before:], "Our quantities against each supplier row."))
 
-    # 6. The supplier's own rows add up to their own total.
+    # 7. The supplier's own rows add up to their own total.
     before = len(findings)
     used = _used_quotes(request)
     for quote in used:
-        findings.extend(_supplier_arithmetic(quote))
+        findings.extend(_supplier_arithmetic(request, quote))
     checks.append(_check(
         "supplier", "Each supplier quote adds up", findings[before:],
         f"{len(used)} supplier quote(s): rows × prices against their totals."
@@ -429,7 +1033,7 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
         skipped=not used,
     ))
 
-    # 7. The exchange rate is there when two currencies are.
+    # 8. The exchange rate is there when two currencies are.
     before = len(findings)
     foreign = {
         (q.currency or "").upper() for q in used if (q.currency or "").upper() not in ("", cur)
@@ -449,7 +1053,7 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
         else "Each supplier quote carries its own rate.",
     ))
 
-    # 8. The totals and the tax, worked out again.
+    # 9. The totals and the tax, worked out again.
     before = len(findings)
     sub = sum((_money(i.line_total) for i in items), _ZERO)
     excl = sub - (request.discount or _ZERO) + (request.shipping_charge or _ZERO) + (
@@ -458,7 +1062,7 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
     pct = request.tax_percentage or _ZERO
     tax = _money(excl * pct / Decimal(100)) if pct > 0 else _ZERO
     total = excl + tax
-    if _differs(total, _money(request.total)) or abs(total - _money(request.total)) > _CENT:
+    if abs(total - _money(request.total)) > _CENT:
         findings.append(Finding(
             WARN, "Totals differ by the rounding",
             f"Adding the lines rounded to the cent gives {cur} {_n(total)}; the quote shows "
@@ -471,7 +1075,7 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
         f"total {cur} {_n(total)}.",
     ))
 
-    # 9. Estimates in the landed cost, for the record.
+    # 10. Estimates in the landed cost, for the record.
     estimates = [row.label for row in report.cost_rows if row.is_estimate]
     if estimates:
         findings.append(Finding(
@@ -479,7 +1083,33 @@ def recalculate(request: QuoteRequest, report: CostingReport) -> tuple[list[Chec
             f"{', '.join(estimates)} {'is an estimate' if len(estimates) == 1 else 'are estimates'}"
             f" — confirm before the PO.",
         ))
-    return checks, findings
+
+    figures = {
+        "reference": report.reference,
+        "title": report.title,
+        "customer": report.customer.name,
+        "currency": report.currency,
+        "target_margin": str(margin) if margin is not None else None,
+        "walk_away": str(walk_away),
+        "fx_rate": str(request.fx_rate) if request.fx_rate else None,
+        "supplier_currency": request.supplier_currency,
+        "sub_total": str(report.sub_total.amount),
+        "tax_label": report.tax_label,
+        "tax": str(report.tax_total.amount),
+        "total": str(report.total_incl_tax.amount),
+        "landed": str(report.landed_total.amount),
+        "margin": str(report.gross_margin.amount),
+        "margin_percent": (
+            str(report.gross_margin_percent) if report.gross_margin_percent is not None else None
+        ),
+        "suppliers": [s.name for s in report.suppliers if s.name] or (
+            [report.supplier.name] if report.supplier.name else []
+        ),
+        "build_up": totals,
+        "documents": documents,
+        "lines": lines,
+    }
+    return checks, findings, figures
 
 
 def _check(
@@ -489,6 +1119,8 @@ def _check(
         return Check(key, label, SKIP, detail)
     if any(f.severity == ERROR for f in found):
         status = FAIL
+    elif any(f.severity == GAP for f in found):
+        status = GAP
     elif any(f.severity == WARN for f in found):
         status = WARN
     else:
@@ -504,21 +1136,11 @@ def _line_of(text: str) -> int | None:
     return None
 
 
-def _used_quotes(request: QuoteRequest) -> list[SupplierQuote]:
-    """The supplier quotes the lines are priced from, the chosen one first."""
-    if request.comparison is None:
-        return []
-    ids = {i.source_supplier_quote_id for i in request.items if i.source_supplier_quote_id}
-    if request.selected_supplier_quote_id:
-        ids.add(request.selected_supplier_quote_id)
-    quotes = [q for q in request.comparison.quotes if q.id in ids]
-    quotes.sort(key=lambda q: q.id != request.selected_supplier_quote_id)
-    return quotes
-
-
-def _supplier_arithmetic(quote: SupplierQuote) -> list[Finding]:
+def _supplier_arithmetic(request: QuoteRequest, quote: SupplierQuote) -> list[Finding]:
     """Their rows against their own totals. A row or a total that does not add
-    up usually means the reading of their document went wrong somewhere."""
+    up usually means the reading of their document went wrong somewhere —
+    unless the rows are their total plus the tax, which the reading check
+    has already said."""
     out: list[Finding] = []
     cur = (quote.currency or "").upper()
     rows = sorted(quote.items, key=lambda r: r.position or 0)
@@ -529,9 +1151,7 @@ def _supplier_arithmetic(quote: SupplierQuote) -> list[Finding]:
 
     # Every row's total the same share above quantity × price: their rows
     # carry the tax (6 × 150 = 900, row 945: 5%). One fact, not six misreads.
-    ratios = [
-        r.line_total / w for r, w in pairs if r.line_total is not None and w > 0
-    ]
+    ratios = [r.line_total / w for r, w in pairs if r.line_total is not None and w > 0]
     uplift = ratios[0] if ratios else None
     constant = (
         uplift is not None
@@ -546,7 +1166,7 @@ def _supplier_arithmetic(quote: SupplierQuote) -> list[Finding]:
             f"every row — their tax, most likely. The cost was taken from the unit price.",
         ))
     else:
-        for n, (row, w) in enumerate(zip(rows, worked, strict=True), 1):
+        for n, (row, w) in enumerate(pairs, 1):
             if row.line_total is not None and _differs(w, row.line_total):
                 out.append(Finding(
                     WARN, "Supplier row doesn't add up",
@@ -555,6 +1175,8 @@ def _supplier_arithmetic(quote: SupplierQuote) -> list[Finding]:
                     f"{_n(row.line_total)}. The supplier's quote may have been misread.",
                 ))
     if quote.quoted_total is not None and quote.quoted_total > 0 and rows:
+        if _tax_in_rows(request, quote) is not None:
+            return out
         less, more, tax = quote.discount or _ZERO, quote.freight or _ZERO, quote.tax or _ZERO
         expected = goods - less + more
         candidates = {
@@ -579,41 +1201,52 @@ def _supplier_arithmetic(quote: SupplierQuote) -> list[Finding]:
 _SYSTEM: Final = (
     "You are the second checker on a sales quote before it goes to management for "
     "approval. A procurement system has priced the quote from supplier quotations and "
-    "already recalculated every sum. Your job is to read the supplier's own documents "
-    "and compare them with the cost sheet. Copy figures exactly as printed; never "
-    "calculate a total or a margin. Write in plain, short sentences a salesperson "
+    "worked out every sum. Your job is to read the supplier's own documents carefully, "
+    "transcribe them exactly, and check the whole quote against them. Copy figures exactly "
+    "as printed; never calculate. Write in plain, short sentences a salesperson "
     "understands. Reply with one JSON object and nothing else — no prose, no code fence."
 )
 
 _INSTRUCTIONS: Final = """
 Read the supplier documents attached (and the supplier emails below, if any), then the
-cost sheet.
+cost sheet and our cost build-up.
 
-1. For every line of the cost sheet, find that item on the supplier's own document and copy
-   the unit price, quantity and currency exactly as printed there. If the item is not on any
-   attached document, set found_on_document to false and leave the numbers 0. Say whether
-   the part number or description on the document matches the line.
+1. Transcribe each supplier document whole, into "documents":
+   - every item row: part number, description, quantity, the price for ONE unit exactly as
+     printed, and the row amount exactly as printed. If the document only prints unit
+     prices that include tax, copy them and set unit_prices_include_tax to true;
+   - every charge printed on it (delivery, freight, packing, handling, installation, bank
+     or card fees), with its amount;
+   - its subtotal, tax and total as printed, and its validity, delivery time, payment
+     terms and incoterms as written.
 
-2. List insights: things on the supplier's documents that make our cost, price or margin
-   wrong or risky. For example:
-   - a price on the document that differs from the cost sheet's supplier price
-   - charges the supplier excludes or adds (freight, installation, licences, packing, bank
-     charges) that are not in our landed cost
-   - the supplier's price basis (EXW, FOB, ex-stock) against how we deliver
-   - a validity that has run out, or runs out soon, as of today's date
-   - minimum order quantities, lead times, payment terms that change the cost
-   - an item on the cost sheet the supplier did not quote, or a different model or part
-   Leave out anything already listed under OUR CHECKS FOUND. Leave out sums: they are
-   checked. If everything matches, return no insights and say so in the summary.
-   Not worth saying: that the supplier's quote is addressed to Hamdaz (we are the buyer,
-   it always is); exchange-rate risk between AED and USD (the dirham is pegged to the
-   dollar); that the customer differs from the supplier's addressee.
+2. Check the whole quote and list insights. Our code has worked out each line's cost
+   build-up (the supplier's price, a charge added on top, supplier items bundled into one
+   line) and every margin. Check against the documents:
+   - a charge we add that the supplier also charges (counted twice), or a charge the
+     supplier makes that is not in our cost;
+   - a bundle that does not belong together, or an item the customer asked for that no
+     supplier quoted;
+   - the supplier's price basis (EXW, FOB, ex-stock, bare unit, accessories excluded)
+     against what we are selling;
+   - a validity that has run out or runs out soon (today's date is given), minimum
+     orders, lead times, payment terms that tie up cash or change the cost;
+   - a different model, specification or part from the one on the cost sheet.
+   Leave out arithmetic and price-by-price comparisons: our code does those from your
+   transcription. Leave out anything already under OUR CHECKS FOUND. Not worth saying:
+   that the quote is addressed to Hamdaz (we are the buyer); exchange-rate risk between
+   AED and USD (the dirham is pegged); that the customer differs from the addressee.
+   If everything is in order, return no insights and say so in the summary.
 
 Use exactly these keys:
 {
- "summary": "one or two sentences: does the cost sheet match what the supplier wrote?",
- "lines": [{"line": 1, "found_on_document": true, "unit_price": 0, "quantity": 0,
-            "currency": "", "description_matches": true, "note": ""}],
+ "summary": "two or three sentences: does the cost sheet stand up against the documents?",
+ "documents": [{"supplier": "", "currency": "", "unit_prices_include_tax": false,
+   "rows": [{"part_number": "", "description": "", "quantity": 0, "unit_price": 0,
+             "amount": 0}],
+   "charges": [{"label": "", "amount": 0}],
+   "subtotal": 0, "tax": 0, "total": 0,
+   "validity": "", "delivery": "", "payment": "", "incoterms": ""}],
  "insights": [{"severity": "warn or info", "line": 0, "title": "under 8 words",
                "detail": "one or two sentences"}]
 }
@@ -636,54 +1269,52 @@ def _cost_sheet(request: QuoteRequest, figures: dict[str, Any], findings: list[F
     if figures.get("fx_rate") and figures.get("supplier_currency"):
         out.append(f"Exchange rate: 1 {cur} = {figures['fx_rate']} {figures['supplier_currency']}.")
     out.append("")
-    out.append("COST SHEET (line: our item | supplier row we costed from | our figures):")
+    out.append("COST SHEET AND OUR BUILD-UP (a unit, in " + cur + "):")
     for line in figures["lines"]:
-        supplier = (
-            f"{line['supplier']}: {line['supplier_quantity']} {line['supplier_unit'] or ''} @ "
-            f"{line['supplier_currency']} {line['supplier_price']}"
-            if line["supplier"]
-            else "no supplier row"
-        )
+        items = " + ".join(
+            f"{s['part'] or s['description'][:30]} {s['printed']}"
+            for s in line.get("supplier_items") or []
+        ) or "no supplier row"
         out.append(
             f"{line['line']}. {line['part'] or ''} {line['name']} | qty {line['quantity']} "
-            f"{line['unit'] or ''} | {supplier} | our cost {line['cost'] or '—'} {cur} each, "
-            f"landed {line['landed'] or '—'} {cur} (line), sell {line['rate']} {cur} each, "
-            f"line total {line['total']}, margin {line['margin_percent'] or '—'}%"
+            f"{line['unit'] or ''} | supplier: {items} | supplier price "
+            f"{line['supplier_each'] or '—'}"
+            f" + charge {line['charge_each'] or '—'} = our cost {line['cost'] or '—'}"
+            f" ({line['charge_note'] or 'no charge'}) | landed {line['landed'] or '—'} | sell "
+            f"{line['rate']} | margin {line['margin_percent'] or '—'}% as costed, "
+            f"{line['before_charges_percent'] or '—'}% before charges"
         )
+    totals = figures.get("build_up") or {}
     out.append(
-        f"TOTALS: before tax {figures['sub_total']}, {figures['tax_label']} {figures['tax']}, "
-        f"total {figures['total']} {cur}; landed cost {figures['landed']}; margin "
-        f"{figures['margin']} ({figures['margin_percent'] or '—'}%)."
+        f"TOTALS: sale before tax {totals.get('sale')}; supplier goods "
+        f"{totals.get('supplier_goods') or '—'}; charges in our costs "
+        f"{totals.get('charges_in_cost') or '—'}; other landed costs {totals.get('landed_other')}"
+        f"; landed {figures['landed']}; margin {figures['margin']} "
+        f"({figures['margin_percent'] or '—'}%)."
     )
     pack = bidpack.build(request)
     if pack.landed.elements:
-        out.append("LANDED COST ROWS: " + "; ".join(
+        out.append("LANDED COST TAB: " + "; ".join(
             f"{el.label} {_n(el.amount_base)}" for el in pack.landed.elements
         ))
     out.append("")
-    out.append("SUPPLIER QUOTES (as our system read them):")
+    out.append("SUPPLIER QUOTES AS OUR SYSTEM READ THEM (check them against the documents):")
     for quote in _used_quotes(request):
         terms = {
             "number": quote.quote_number, "date": quote.quote_date, "validity": quote.validity,
             "delivery": quote.delivery_time, "payment": quote.payment_terms,
             "incoterms": quote.incoterms, "warranty": quote.warranty, "notes": quote.notes,
-            "quoted total": quote.quoted_total, "discount": quote.discount,
-            "freight": quote.freight, "tax": quote.tax,
+            "quoted total": quote.quoted_total,
         }
         out.append(f"- {quote.supplier_name} ({quote.currency}): " + "; ".join(
             f"{k} {v}" for k, v in terms.items() if v not in (None, "")
         ))
-        if quote.charges:
-            out.append(f"  charges: {json.dumps(quote.charges, default=str)[:800]}")
         for n, row in enumerate(sorted(quote.items, key=lambda r: r.position or 0), 1):
             out.append(
-                f"  row {n}: {row.part_number or ''} {row.description[:160]} | {row.quantity} "
-                f"{row.unit or ''} @ {row.unit_price}"
-                + (f" = {row.line_total}" if row.line_total is not None else "")
+                f"  row {n}: {row.part_number or ''} {(row.description or '')[:160]} | "
+                f"{row.quantity} {row.unit or ''}"
             )
-    emails = [
-        d for d in request.documents if str(d.kind) == DocumentKind.SUPPLIER_EMAIL
-    ]
+    emails = [d for d in request.documents if str(d.kind) == DocumentKind.SUPPLIER_EMAIL]
     if emails:
         out.append("")
         out.append("SUPPLIER EMAILS:")
@@ -740,60 +1371,12 @@ async def _files(request: QuoteRequest, drive: Any) -> list[tuple[str, str, byte
     return out
 
 
-def _number(value: Any) -> Decimal | None:
-    try:
-        number = Decimal(str(value).replace(",", "").strip())
-    except Exception:  # noqa: BLE001 - an unreadable figure is no figure
-        return None
-    return number if number.is_finite() and number > 0 else None
-
-
-def compare_reading(
-    request: QuoteRequest, payload: dict[str, Any], figures: dict[str, Any]
-) -> list[Finding]:
-    """What the model read, measured by us against what the quote was costed
-    from, and its advice, capped at "to check"."""
+def insights_of(payload: dict[str, Any], figures: dict[str, Any]) -> list[Finding]:
+    """The model's own observations, capped at "to check": advice, never a
+    mistake on its say-so."""
     out: list[Finding] = []
-    by_line = {line["line"]: line for line in figures["lines"]}
-    for raw in payload.get("lines") or []:
-        if not isinstance(raw, dict):
-            continue
-        try:
-            n = int(raw.get("line") or 0)
-        except (TypeError, ValueError):
-            continue
-        ours = by_line.get(n)
-        if ours is None or not raw.get("found_on_document"):
-            continue
-        name = ours["name"]
-        seen_price = _number(raw.get("unit_price"))
-        held = _number(ours.get("supplier_price"))
-        seen_cur = str(raw.get("currency") or "").strip().upper()
-        same_cur = not seen_cur or seen_cur == (ours.get("supplier_currency") or "")
-        if seen_price is not None and held is not None and same_cur and _differs(seen_price, held):
-            out.append(Finding(
-                ERROR, "Supplier's document shows another price",
-                f"Line {n} ({name}): the supplier's document shows {seen_cur or ''} "
-                f"{_n(seen_price)} each, but the quote was costed from {_n(held)}. Open the "
-                f"supplier quote and correct whichever is wrong.".replace("  ", " "),
-                n, "ai",
-            ))
-        seen_qty = _number(raw.get("quantity"))
-        held_qty = _number(ours.get("supplier_quantity"))
-        if seen_qty is not None and held_qty is not None and _differs(seen_qty, held_qty):
-            out.append(Finding(
-                WARN, "Supplier's document shows another quantity",
-                f"Line {n} ({name}): the supplier's document shows a quantity of "
-                f"{_qty(seen_qty)}; the quote read {_qty(held_qty)}.", n, "ai",
-            ))
-        if raw.get("description_matches") is False:
-            note = str(raw.get("note") or "").strip()[:300]
-            out.append(Finding(
-                WARN, "Item may not be what was quoted",
-                f"Line {n} ({name}): the part or description on the supplier's document "
-                f"does not match.{(' ' + note) if note else ''}", n, "ai",
-            ))
-    for raw in (payload.get("insights") or [])[:12]:
+    lines = {line["line"] for line in figures["lines"]}
+    for raw in (payload.get("insights") or [])[:14]:
         if not isinstance(raw, dict):
             continue
         title = str(raw.get("title") or "").strip()[:120]
@@ -804,47 +1387,47 @@ def compare_reading(
             n = int(raw.get("line") or 0) or None
         except (TypeError, ValueError):
             n = None
-        if n is not None and n not in by_line:
+        if n is not None and n not in lines:
             n = None
         severity = WARN if str(raw.get("severity") or "").lower() == WARN else INFO
         out.append(Finding(severity, title or "From the supplier's documents", detail, n, "ai"))
     return out
 
 
-async def review(
+async def read_documents(
     request: QuoteRequest,
     figures: dict[str, Any],
     findings: list[Finding],
     model: llm.TextModel | None,
     settings: Settings,
     drive: Any = None,
-) -> tuple[list[Finding], str | None, str | None, str | None]:
-    """The model's reading: (findings, its summary, who answered, why not)."""
+) -> tuple[dict[str, Any] | None, str | None, str | None, str | None]:
+    """The model's reading: (its whole answer, its summary, who answered, why not)."""
     if not settings.quote_check_ai:
-        return [], None, None, "The AI review is switched off (QUOTE_CHECK_AI)."
+        return None, None, None, "The AI review is switched off (QUOTE_CHECK_AI)."
     if model is None or not getattr(model, "can_see", False):
-        return [], None, None, "No Claude key is configured, so only our own recalculation ran."
+        return None, None, None, "No Claude key is configured, so only our own recalculation ran."
     files = await _files(request, drive)
     text = _cost_sheet(request, figures, findings)
     if not files:
         text = (
             "No supplier document file is attached (the quotes were typed or read from a "
-            "spreadsheet). Compare the supplier rows and emails below with the cost sheet "
-            "instead, and set found_on_document to false.\n\n" + text
+            "spreadsheet). Leave documents empty and check the cost sheet against the "
+            "supplier rows and emails below instead.\n\n" + text
         )
     answer = await model.look(
         system=_SYSTEM,
         text=f"{_INSTRUCTIONS}\n\n{text}",
         files=files,
         claude_model=settings.quote_check_model,
-        max_tokens=8000,
+        max_tokens=16000,
         label=f"Verification · {figures['reference']}",
         timeout_seconds=settings.quote_check_timeout_seconds,
     )
     if answer is None:
-        return [], None, None, "The AI review did not answer this time; our own checks stand."
-    summary = str(answer.payload.get("summary") or "").strip()[:800] or None
-    return compare_reading(request, answer.payload, figures), summary, answer.who, None
+        return None, None, None, "The AI review did not answer this time; our own checks stand."
+    summary = str(answer.payload.get("summary") or "").strip()[:900] or None
+    return answer.payload, summary, answer.who, None
 
 
 # ── the whole check ────────────────────────────────────────────────────
@@ -853,6 +1436,8 @@ async def review(
 def verdict_of(findings: list[Finding]) -> str:
     if any(f.severity == ERROR for f in findings):
         return PROBLEM
+    if any(f.severity == GAP for f in findings):
+        return MARGIN_GAP
     if any(f.severity == WARN for f in findings):
         return CHECK
     return OK
@@ -860,24 +1445,37 @@ def verdict_of(findings: list[Finding]) -> str:
 
 def summary_of(findings: list[Finding]) -> str:
     errors = sum(1 for f in findings if f.severity == ERROR)
+    gaps = sum(1 for f in findings if f.severity == GAP)
     warns = sum(1 for f in findings if f.severity == WARN)
+    parts = []
     if errors:
-        head = f"{errors} mistake{'s' if errors > 1 else ''} found"
-        return head + (f", and {warns} thing{'s' if warns > 1 else ''} to check." if warns else ".")
+        parts.append(f"{errors} mistake{'s' if errors > 1 else ''}")
+    if gaps:
+        parts.append(f"{gaps} margin gap{'s' if gaps > 1 else ''} to explain")
+    if parts:
+        if warns:
+            parts.append(f"{warns} thing{'s' if warns > 1 else ''} to check")
+        head = ", ".join(parts[:-1]) + (" and " if len(parts) > 1 else "") + parts[-1]
+        return f"{head[0].upper()}{head[1:]}." if errors else f"No mistakes: {head}."
     if warns:
         return f"No mistakes. {warns} thing{'s' if warns > 1 else ''} to check before approving."
-    return "No problems found: the cost sheet matches the supplier quotes and the sums add up."
+    return "No problems found: every cost is explained by the supplier's quote and the sums add up."
 
 
 def _mark_lines(figures: dict[str, Any], findings: list[Finding]) -> None:
     worst: dict[int, str] = {}
-    rank = {ERROR: 2, WARN: 1, INFO: 0}
+    rank = {ERROR: 3, GAP: 2, WARN: 1, INFO: 0}
     for f in findings:
         if f.line is not None and rank[f.severity] >= rank.get(worst.get(f.line, INFO), 0):
             worst[f.line] = f.severity
     for line in figures["lines"]:
         severity = worst.get(line["line"])
-        line["status"] = PROBLEM if severity == ERROR else CHECK if severity == WARN else OK
+        line["status"] = (
+            PROBLEM if severity == ERROR
+            else MARGIN_GAP if severity == GAP
+            else CHECK if severity == WARN
+            else OK
+        )
 
 
 async def run(
@@ -890,25 +1488,24 @@ async def run(
     drive: Any = None,
 ) -> tuple[QuoteVerification, list[llm.ModelCall]]:
     """Check the quote as it stands. The row is returned unsaved; the caller
-    adds it, with the model calls it made, to the session."""
-    checks, findings = recalculate(request, report)
-    figures = _figures(request, report)
+    adds it, with the model calls it made, to the session.
+
+    Our recalculation runs first, so the model is shown our build-up; the
+    model's transcription of the documents then prices it again from what is
+    printed, and our recalculation is run once more on that reading."""
+    checks, findings, figures = analyse(request, report)
+    reading = ai_summary = who = None
     with llm.capture() as calls:
         try:
-            more, ai_summary, who, note = await review(
+            reading, ai_summary, who, note = await read_documents(
                 request, figures, findings, model, settings, drive
             )
         except Exception:  # noqa: BLE001 - our own checks still stand
             logger.exception("AI review of quote %s failed", request.id)
-            more, ai_summary, who = [], None, None
             note = "The AI review failed; our own checks stand."
-    if who is not None:
-        checks.append(_check(
-            "reading", "The supplier's documents say what the quote was costed from",
-            [f for f in more if f.source == "ai" and f.title.startswith("Supplier's document")],
-            "Read by Claude Haiku from the supplier's own documents, and compared by our code.",
-        ))
-    findings = findings + more
+    if reading is not None:
+        checks, findings, figures = analyse(request, report, reading)
+        findings = findings + insights_of(reading, figures)
     _mark_lines(figures, findings)
     cost = sum((c.cost_usd for c in calls), Decimal(0))
     row = QuoteVerification(
@@ -935,6 +1532,10 @@ async def run(
 
 def errors(row: QuoteVerification) -> list[dict[str, Any]]:
     return [f for f in row.findings if f.get("severity") == ERROR]
+
+
+def gaps(row: QuoteVerification) -> list[dict[str, Any]]:
+    return [f for f in row.findings if f.get("severity") == GAP]
 
 
 def is_current(row: QuoteVerification | None, request: QuoteRequest) -> bool:

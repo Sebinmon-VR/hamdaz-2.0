@@ -12,6 +12,7 @@ as one pack: the verdict, what was checked, the lines, then what was found.
 
 from __future__ import annotations
 
+import contextlib
 import io
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -63,6 +64,8 @@ __all__ = ["PDF_TYPE", "filename_for", "render"]
 PAGE_W, PAGE_H = A4
 GREEN = colors.HexColor("#e3f4ea")
 GREEN_TEXT = colors.HexColor("#1f6b3a")
+GAP_PINK = colors.HexColor("#fdf0f6")
+GAP_TEXT = colors.HexColor("#b8226a")
 #: The office the report is read in: times are printed in its clock.
 CLOCK: Final = ZoneInfo("Asia/Dubai")
 
@@ -70,15 +73,18 @@ _VERDICT: Final = {
     "ok": ("No problems found", GREEN, GREEN_TEXT),
     "check": ("Check before approving", AMBER, AMBER_TEXT),
     "problem": ("Mistakes found", LOSS_RED, LOSS_TEXT),
+    "gap": ("Margin gap — explain before approving", GAP_PINK, GAP_TEXT),
 }
 _STATUS: Final = {
     "pass": ("Passed", GREEN, GREEN_TEXT),
     "warn": ("To check", AMBER, AMBER_TEXT),
     "fail": ("Mistake", LOSS_RED, LOSS_TEXT),
+    "gap": ("Margin gap", GAP_PINK, GAP_TEXT),
     "skip": ("Not checked", ROW_BLUE, MUTED),
 }
 _SEVERITY: Final = {
     "error": ("Mistake", LOSS_RED, LOSS_TEXT),
+    "gap": ("Margin gap", GAP_PINK, GAP_TEXT),
     "warn": ("To check", AMBER, AMBER_TEXT),
     "info": ("Note", ROW_BLUE, NAVY),
 }
@@ -86,6 +92,7 @@ _LINE_STATUS: Final = {
     "ok": ("OK", GREEN, GREEN_TEXT),
     "check": ("Check", AMBER, AMBER_TEXT),
     "problem": ("Mistake", LOSS_RED, LOSS_TEXT),
+    "gap": ("Margin gap", GAP_PINK, GAP_TEXT),
 }
 
 
@@ -226,19 +233,37 @@ def _verdict_block(row: QuoteVerification) -> Table:
         Spacer(1, 3),
         *[Paragraph(f, _style("v_fact", fontSize=7.8, leading=10, textColor=MUTED)) for f in facts],
     ]
+    built = figures.get("build_up") or {}
     tiles = [
+        ("Sale before tax", f"{cur} {_m(built.get('sale') or figures.get('sub_total'))}"),
         ("Total incl. tax", f"{cur} {_m(figures.get('total'))}"),
+    ]
+    if built.get("supplier_goods") is not None:
+        tiles += [
+            ("Supplier's prices", f"{cur} {_m(built.get('supplier_goods'))}"),
+            ("+ Charges in our costs", f"{cur} {_m(built.get('charges_in_cost'))}"),
+        ]
+    tiles += [
         ("Landed cost", f"{cur} {_m(figures.get('landed'))}"),
-        ("Margin", f"{_p(figures.get('margin_percent'))}  ({cur} {_m(figures.get('margin'))})"),
         (
-            "Target / walk-away",
-            f"{_p(figures.get('target_margin'))} / {_p(figures.get('walk_away'))}",
+            "Margin as costed",
+            f"{_p(figures.get('margin_percent'))}  ({cur} {_m(figures.get('margin'))})",
         ),
     ]
+    if built.get("before_charges") is not None:
+        tiles.append((
+            "Margin before charges",
+            f"{_p(built.get('before_charges_percent'))}  "
+            f"({cur} {_m(built.get('before_charges'))})",
+        ))
+    tiles.append((
+        "Target / walk-away",
+        f"{_p(figures.get('target_margin'))} / {_p(figures.get('walk_away'))}",
+    ))
     right = Table(
         [[_cell(_esc(label).upper(), bold=True, colour=MUTED, size=6.4),
           _cell(_esc(value), bold=True, align="right", size=8.2)] for label, value in tiles],
-        colWidths=[78, 120],
+        colWidths=[92, 126],
     )
     right.setStyle(TableStyle([
         ("LINEBELOW", (0, 0), (-1, -2), 0.5, LINE),
@@ -248,7 +273,7 @@ def _verdict_block(row: QuoteVerification) -> Table:
         ("RIGHTPADDING", (0, 0), (-1, -1), 4),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
-    block = Table([[left, right]], colWidths=[WIDTH - 210, 210])
+    block = Table([[left, right]], colWidths=[WIDTH - 228, 228])
     block.setStyle(TableStyle([
         ("BOX", (0, 0), (-1, -1), 0.6, BOX),
         ("BACKGROUND", (0, 0), (-1, -1), PANEL),
@@ -275,6 +300,29 @@ def _overridden(row: QuoteVerification) -> Table | None:
                                           textColor=LOSS_TEXT))]], colWidths=[WIDTH])
     box.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), LOSS_RED),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    return box
+
+
+def _explained(row: QuoteVerification) -> Table | None:
+    """The sender's answer to the margin gaps, where the approver reads first."""
+    explained = (row.figures or {}).get("explanation") or {}
+    if not explained.get("text"):
+        return None
+    when = None
+    with contextlib.suppress(TypeError, ValueError):
+        when = _when(datetime.fromisoformat(str(explained.get("at"))))
+    text = (
+        f"<b>Margin gap explained by {_esc(explained.get('by') or 'the sender')}"
+        f"{f' on {when}' if when else ''}:</b> {_esc(explained.get('text'))}"
+    )
+    box = Table([[Paragraph(text, _style("why", fontSize=8.2, leading=10.5,
+                                          textColor=GAP_TEXT))]], colWidths=[WIDTH])
+    box.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), GAP_PINK),
         ("TOPPADDING", (0, 0), (-1, -1), 6),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
         ("LEFTPADDING", (0, 0), (-1, -1), 8),
@@ -310,7 +358,8 @@ def _checks_table(row: QuoteVerification) -> Table:
     return _table(rows, [190, 66, WIDTH - 256])
 
 
-def _lines_table(row: QuoteVerification) -> Table:
+def _legacy_lines_table(row: QuoteVerification) -> Table:
+    """The line table of a check stored before the cost build-up."""
     figures = row.figures
     cur = figures.get("currency") or ""
     rows: list[list[Any]] = [[
@@ -344,9 +393,173 @@ def _lines_table(row: QuoteVerification) -> Table:
                          40, 50])
 
 
+def _item(line: dict[str, Any]) -> str:
+    name = _esc(line.get("name"))
+    part = line.get("part")
+    return f"{_esc(part)} · {name}" if part and part not in (line.get("name") or "") else name
+
+
+def _total_style(table: Table) -> Table:
+    table.setStyle(TableStyle([
+        ("LINEABOVE", (0, -1), (-1, -1), 1.0, NAVY),
+        ("BACKGROUND", (0, -1), (-1, -1), PANEL),
+    ]))
+    return table
+
+
+def _build_up_table(row: QuoteVerification) -> Table:
+    """Each line's cost, explained: the supplier's printed price (and the
+    other items it covers), the charge on top, and what we costed."""
+    figures = row.figures
+    cur = figures.get("currency") or ""
+    built = figures.get("build_up") or {}
+    rows: list[list[Any]] = [[
+        _head("#"), _head("Item"), _head("Qty", "right"),
+        _head("Supplier's items (printed, before tax)"), _head("Supplier", "right"),
+        _head("+ Charge", "right"), _head(f"= Cost ({cur})", "right"),
+        _head("Landed", "right"), _head("Status"),
+    ]]
+    for line in figures.get("lines") or []:
+        supplied = line.get("supplier_items") or []
+        if supplied:
+            parts = "<br/>".join(
+                f"{_esc(s.get('part') or str(s.get('description') or '')[:28])} "
+                f"{_esc(line.get('supplier_currency') or '')} {_m(s.get('printed'))}"
+                + (" <font color='#8593a1'>(bundled)</font>" if s.get("role") == "bundle" else "")
+                for s in supplied
+            )
+        else:
+            parts = "<font color='#8593a1'>no supplier row</font>"
+        note = line.get("charge_note") or ""
+        charge = _m(line.get("charge_each"))
+        if note and not note.startswith("+"):
+            charge += f"<br/><font size='6' color='#a32d2d'>{_esc(note)}</font>"
+        rows.append([
+            _cell(str(line.get("line")), size=7.2),
+            _cell(_item(line), size=7.2),
+            _cell(f"{_q(line.get('quantity'))} {_esc(line.get('unit') or '')}".strip(),
+                  align="right", size=7.2),
+            _cell(parts, size=7.0),
+            _cell(_m(line.get("supplier_each")), align="right", size=7.2),
+            _cell(charge, align="right", size=7.2),
+            _cell(_m(line.get("cost")), align="right", size=7.2, bold=True),
+            _cell(_m(line.get("landed")), align="right", size=7.2),
+            _pill(_LINE_STATUS.get(line.get("status"), _LINE_STATUS["ok"])),
+        ])
+    rows.append([
+        _cell("", size=7.2), _cell("<b>Totals</b> (for the quantities)", size=7.2), "", "",
+        _cell(f"<b>{_m(built.get('supplier_goods'))}</b>", align="right", size=7.2),
+        _cell(f"<b>{_m(built.get('charges_in_cost'))}</b>", align="right", size=7.2),
+        _cell(f"<b>{_m(built.get('goods_costed'))}</b>", align="right", size=7.2),
+        _cell(f"<b>{_m(figures.get('landed'))}</b>", align="right", size=7.2), "",
+    ])
+    widths = [14, 100, 36, 124, 50, 48, 56, 52, 0]
+    widths[-1] = WIDTH - sum(widths[:-1])
+    return _total_style(_table(rows, widths))
+
+
+def _margins_table(row: QuoteVerification) -> Table:
+    """What each line makes: on its landed cost, as the quote is costed, and
+    on the supplier's price alone, before any charge we added."""
+    figures = row.figures
+    cur = figures.get("currency") or ""
+    built = figures.get("build_up") or {}
+    rows: list[list[Any]] = [[
+        _head("#"), _head("Item"), _head(f"Sell ({cur})", "right"),
+        _head("Line total", "right"), _head("Margin / unit", "right"),
+        _head("Line margin", "right"), _head("Margin %", "right"),
+        _head("Before charges", "right"), _head("Before charges %", "right"),
+    ]]
+    for line in figures.get("lines") or []:
+        rows.append([
+            _cell(str(line.get("line")), size=7.2),
+            _cell(_item(line), size=7.2),
+            _cell(_m(line.get("rate")), align="right", size=7.2),
+            _cell(_m(line.get("total")), align="right", size=7.2),
+            _cell(_m(line.get("margin_each")), align="right", size=7.2),
+            _cell(_m(line.get("margin_total")), align="right", size=7.2, bold=True),
+            _cell(_p(line.get("margin_percent")), align="right", size=7.2, bold=True),
+            _cell(_m(line.get("before_charges_total")), align="right", size=7.2),
+            _cell(_p(line.get("before_charges_percent")), align="right", size=7.2),
+        ])
+    sale = built.get("sale") or figures.get("sub_total")
+    rows.append([
+        _cell("", size=7.2), _cell("<b>Quote</b>", size=7.2), "",
+        _cell(f"<b>{_m(sale)}</b>", align="right", size=7.2),
+        "",
+        _cell(f"<b>{_m(figures.get('margin'))}</b>", align="right", size=7.2),
+        _cell(f"<b>{_p(figures.get('margin_percent'))}</b>", align="right", size=7.2),
+        _cell(f"<b>{_m(built.get('before_charges'))}</b>", align="right", size=7.2),
+        _cell(f"<b>{_p(built.get('before_charges_percent'))}</b>", align="right", size=7.2),
+    ])
+    widths = [14, 0, 56, 60, 56, 62, 48, 62, 62]
+    widths[1] = WIDTH - sum(widths)
+    return _total_style(_table(rows, widths))
+
+
+_READ_STATUS: Final = {
+    "agrees": ("Agrees", GREEN, GREEN_TEXT),
+    "read with tax": ("Tax taken out", AMBER, AMBER_TEXT),
+    "differs": ("Differs", LOSS_RED, LOSS_TEXT),
+    "not on the document": ("Not seen", ROW_BLUE, MUTED),
+}
+
+
+def _documents(row: QuoteVerification) -> list[Any]:
+    """Each supplier's document as it was read: our reading, the second
+    reader's, the price used, and the document's charges and terms."""
+    out: list[Any] = []
+    for doc in row.figures.get("documents") or []:
+        cur = doc.get("currency") or ""
+        heading = f"<b>{_esc(doc.get('supplier'))}</b> ({_esc(cur)})"
+        if doc.get("total"):
+            heading += f" · their total before tax {_esc(cur)} {_m(doc.get('total'))}"
+        if doc.get("tax_in_reading"):
+            heading += f" · our reading had {_p(doc.get('tax_in_reading'))} tax in its prices"
+        out.append(Paragraph(heading, _style("doc_h", fontSize=8, leading=10.5, textColor=INK)))
+        out.append(Spacer(1, 2))
+        rows: list[list[Any]] = [[
+            _head("Row"), _head("Part / description"), _head("Qty", "right"),
+            _head("Our reading", "right"), _head("Their document", "right"),
+            _head("Used", "right"), _head(""),
+        ]]
+        for r in doc.get("rows") or []:
+            desc = _esc(r.get("part") or "")
+            if r.get("description"):
+                desc += f" {_esc(str(r.get('description'))[:70])}"
+            status = r.get("status") or ""
+            rows.append([
+                _cell(str(r.get("row")), size=7.0),
+                _cell(desc.strip(), size=7.0),
+                _cell(_q(r.get("quantity")), align="right", size=7.0),
+                _cell(_m(r.get("read")), align="right", size=7.0),
+                _cell(_m(r.get("seen")), align="right", size=7.0),
+                _cell(_m(r.get("printed")), align="right", size=7.0, bold=True),
+                _pill(_READ_STATUS[status]) if status in _READ_STATUS else "",
+            ])
+        widths = [28, 0, 34, 62, 66, 58, 66]
+        widths[1] = WIDTH - sum(widths)
+        out.append(_table(rows, widths))
+        extra = []
+        charges = doc.get("charges") or []
+        if charges:
+            listed = ", ".join(f"{_esc(c['label'])} {_m(c['amount'])}" for c in charges)
+        else:
+            listed = "none" if doc.get("read_twice") else "not read"
+        extra.append(f"Charges on their document: {listed}")
+        terms = {k: v for k, v in (doc.get("terms") or {}).items() if v}
+        if terms:
+            extra.append(" · ".join(f"{k.capitalize()}: {_esc(v)}" for k, v in terms.items()))
+        for text in extra:
+            out.append(Paragraph(text, _style("doc_x", fontSize=7.2, leading=9.4,
+                                              textColor=MUTED)))
+        out.append(Spacer(1, 6))
+    return out
+
+
 def _findings_table(findings: list[dict[str, Any]]) -> Table:
     rows: list[list[Any]] = [[_head(""), _head("Line"), _head("What was found")]]
-    order = {"error": 0, "warn": 1, "info": 2}
+    order = {"error": 0, "gap": 1, "warn": 2, "info": 3}
     for f in sorted(findings, key=lambda f: (order.get(f.get("severity"), 3), f.get("line") or 0)):
         text = f"<b>{_esc(f.get('title'))}</b>"
         if f.get("detail"):
@@ -388,15 +601,39 @@ def render(row: QuoteVerification) -> bytes:
     story: list[Any] = [_verdict_block(row), Spacer(1, 6)]
     if (box := _overridden(row)) is not None:
         story += [box, Spacer(1, 6)]
+    if (why := _explained(row)) is not None:
+        story += [why, Spacer(1, 6)]
     story += [
         SectionTitle("1. What was checked", WIDTH),
         _checks_table(row),
         Spacer(1, 7),
-        SectionTitle("2. Line by line", WIDTH),
-        _lines_table(row),
-        Spacer(1, 7),
     ]
-    section = 3
+    section = 2
+    if figures.get("build_up"):
+        story += [
+            KeepTogether([SectionTitle(f"{section}. Cost build-up by line (a unit)", WIDTH),
+                          _build_up_table(row)]),
+            Spacer(1, 7),
+            KeepTogether([SectionTitle(f"{section + 1}. Margin by line", WIDTH),
+                          _margins_table(row)]),
+            Spacer(1, 7),
+        ]
+        section += 2
+        documents = _documents(row)
+        if documents:
+            story += [
+                SectionTitle(f"{section}. The supplier's quote, read twice", WIDTH),
+                Spacer(1, 2),
+                *documents,
+            ]
+            section += 1
+    else:
+        story += [
+            SectionTitle(f"{section}. Line by line", WIDTH),
+            _legacy_lines_table(row),
+            Spacer(1, 7),
+        ]
+        section += 1
     if ours:
         story += [
             KeepTogether([SectionTitle(f"{section}. What our recalculation found", WIDTH),
@@ -419,8 +656,11 @@ def render(row: QuoteVerification) -> bytes:
         ai_story.append(_note(row.ai_note))
     story += [KeepTogether(ai_story[:3]), *ai_story[3:], Spacer(1, 8)]
     story.append(_note(
-        "Our code recalculates every figure; the AI reads the supplier's own documents and "
-        "only its readings that our code confirmed are counted as mistakes. Its other "
+        "Our code recalculates every figure. Each cost is explained as the supplier's price as "
+        "printed, before tax, plus the charge added to the lines and any supplier items a line "
+        "covers; only what is left over is a mistake. Margin as costed is on the landed cost; "
+        "before charges is on the supplier's price alone. The AI reads the supplier's own "
+        "documents again — our code compares its reading with ours — and its other "
         "observations are advice. If the quote changes after this check, run it again: this "
         "report shows the quote as it was at the time above."
     ))

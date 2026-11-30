@@ -1154,6 +1154,7 @@ def _check_out(row: QuoteVerification, request: QuoteRequest) -> VerificationOut
         checked_by=row.checked_by.display_name if row.checked_by else None,
         current=verification.is_current(row, request),
         errors=sum(1 for f in findings if f.get("severity") == verification.ERROR),
+        gaps=sum(1 for f in findings if f.get("severity") == verification.GAP),
         warnings=sum(1 for f in findings if f.get("severity") == verification.WARN),
         sent_anyway_by=row.sent_anyway_by.display_name if row.sent_anyway_by else None,
         sent_anyway_at=row.sent_anyway_at,
@@ -1283,7 +1284,7 @@ async def email_verification(
     mailer: Mailer,
     model: Model,
 ) -> VerificationStateOut:
-    """The latest check's report, from the sender's own mailbox, to whoever can
+    """The latest check's report, from IT Support with the sender copied, to whoever can
     approve the quote and whoever raised it — not to the sender."""
     request = await _load(session, request_id)
     if not await _may_check(session, request, user, roles):
@@ -1316,12 +1317,14 @@ async def email_verification(
             recipients,
             link=_quote_link(request),
             verification=row,
-            sender=user.entra_object_id or "",
+            copy_to=user.email,
         )
     except MailError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"The email didn't go: {exc}") from exc
     row.emailed_at = datetime.now(UTC)
-    row.emailed_to = ", ".join(recipients)[:2000]
+    row.emailed_to = ", ".join(
+        recipients + ([f"{user.email} (copy)"] if user.email else [])
+    )[:2000]
     await session.flush()
     logger.info("verification report for quote %s emailed by %s", request.id, user.email)
     return await _check_state(session, request, row, user=user, roles=roles, model=model)
@@ -2884,9 +2887,29 @@ async def submit(
                 f"The check found {len(mistakes)} mistake{'s' if len(mistakes) > 1 else ''}. "
                 f"Fix {'them' if len(mistakes) > 1 else 'it'} first, or send it anyway.",
             )
+        gaps = verification.gaps(checked)
+        explained = ((payload.explanation if payload else None) or "").strip()
+        if gaps and len(explained) < 5:
+            await session.commit()
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"The check found {len(gaps)} margin gap{'s' if len(gaps) > 1 else ''}: the "
+                f"margin shown isn't the margin on the supplier's prices. Say why to send it.",
+            )
         if mistakes:
             checked.sent_anyway_by_id, checked.sent_anyway_by = user.id, user
             checked.sent_anyway_at = datetime.now(UTC)
+        if gaps:
+            # Kept with the check it answers — in its figures, so no column
+            # is needed — and printed on the report the approvers are sent.
+            checked.figures = {
+                **checked.figures,
+                "explanation": {
+                    "text": explained[:2000],
+                    "by": user.display_name,
+                    "at": datetime.now(UTC).isoformat(),
+                },
+            }
 
     try:
         await service.submit(session, request, user=user, roles=roles)

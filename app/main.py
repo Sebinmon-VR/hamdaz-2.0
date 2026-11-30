@@ -168,7 +168,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.agent_mailer = GraphMailer(settings, http)
     # The website's contact form mails each enquiry to sales through it.
     app.state.website_mailer = GraphMailer(settings, http)
-    # Approvers are told a quote is waiting, from the requester's own mailbox.
+    # Approvers are told a quote is waiting, from IT Support (QUOTE_MAIL_FROM).
     app.state.quote_mailer = QuoteMailer(settings, http)
     # Files the supplier documents people upload into OneDrive. Inert
     # unless a drive is configured — see app/quoting/storage.py.

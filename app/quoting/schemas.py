@@ -1407,6 +1407,9 @@ class VerificationOut(BaseModel):
     #: The quote's figures are still the ones checked.
     current: bool
     errors: int
+    #: Margin gaps: the margin shown is not the margin on the supplier's
+    #: prices, and the cost sheet doesn't say why. Explained on sending.
+    gaps: int = 0
     warnings: int
     sent_anyway_by: str | None = None
     sent_anyway_at: datetime | None = None
@@ -1424,6 +1427,8 @@ class VerificationStateOut(BaseModel):
 
 
 class SubmitIn(BaseModel):
-    """Send for approval. ``send_anyway`` acknowledges mistakes the check found."""
+    """Send for approval. ``send_anyway`` acknowledges mistakes the check found;
+    ``explanation`` answers its margin gaps, and goes to the approvers."""
 
     send_anyway: bool = False
+    explanation: str | None = Field(default=None, max_length=2000)

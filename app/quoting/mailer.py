@@ -192,6 +192,7 @@ _VERDICT_COLOURS = {
     "ok": ("#e3f4ea", "#1f6b3a"),
     "check": ("#fdf1dc", "#8a5a00"),
     "problem": ("#fde2e1", "#a32d2d"),
+    "gap": ("#fdf0f6", "#b8226a"),
 }
 
 
@@ -209,16 +210,27 @@ def _verification_block(verification: QuoteVerification | None) -> str:
             else "The sender"
         )
         text += f" <b>{html.escape(who)} sent it anyway</b>: read the mistakes before approving."
-    mistakes = [f for f in verification.findings if f.get("severity") == "error"][:5]
+    # Mistakes, then margin gaps: the two an approver must read before deciding.
+    shown = [
+        f for f in verification.findings if f.get("severity") in ("error", "gap")
+    ][:6]
     items = "".join(
-        f"<li>{html.escape(str(f.get('title') or ''))}: "
+        f"<li>{'Margin gap — ' if f.get('severity') == 'gap' else ''}"
+        f"{html.escape(str(f.get('title') or ''))}: "
         f"{html.escape(str(f.get('detail') or ''))}</li>"
-        for f in mistakes
+        for f in shown
+    )
+    explained = (verification.figures or {}).get("explanation") or {}
+    why = (
+        f"<div style='margin-top:6px'><b>{html.escape(str(explained.get('by') or 'The sender'))}"
+        f" explains:</b> {html.escape(str(explained.get('text') or ''))}</div>"
+        if explained.get("text") else ""
     )
     return (
         f"<div style='background:{background};color:{colour};padding:10px 12px;"
         f"border-radius:6px;margin:10px 0 14px'><b>Verification:</b> {text}"
         + (f"<ul style='margin:6px 0 0 18px;padding:0'>{items}</ul>" if items else "")
+        + why
         + "<div style='font-size:12px;margin-top:4px'>The verification report is attached.</div>"
         "</div>"
     )
@@ -279,7 +291,14 @@ def _is_bid(request: QuoteRequest) -> bool:
 
 
 class QuoteMailer(GraphMailer):
-    """Every message a quote sends, each one from the person who caused it."""
+    """Every message a quote sends. Approval requests and verification reports
+    go from IT Support (``sender``); decisions and comments from the person who
+    made them."""
+
+    @property
+    def sender(self) -> str:
+        """The mailbox quote mail goes from: IT Support, unless set otherwise."""
+        return (self._settings.quote_mail_from or self._settings.it_support_email or "").strip()
 
     async def send_for_approval(
         self,
@@ -371,12 +390,18 @@ class QuoteMailer(GraphMailer):
                     )
                 )
 
+        # From IT Support, with whoever raised it copied and answering: the
+        # approvers see one sender for every quote, and a reply still reaches
+        # the person who can act on it.
+        requester = request.created_by.email if request.created_by else None
         return await self.send(
-            sender=request.created_by.entra_object_id if request.created_by else "",
+            sender=self.sender,
             recipients=recipients,
             subject=_subject(request),
             html=_body(request, link, report, supplier_emails, supplier, verification),
             attachments=attachments or None,
+            cc=[requester] if requester else None,
+            reply_to=[requester] if requester else None,
         )
 
     async def send_verification(
@@ -386,16 +411,19 @@ class QuoteMailer(GraphMailer):
         *,
         link: str,
         verification: QuoteVerification,
-        sender: str,
+        copy_to: str | None = None,
     ) -> dict[str, Any]:
         """The verification report on its own, after a check run again.
 
-        Sent as the person who pressed Email, to the approvers and whoever
-        raised the quote, with the report attached and its verdict in the body.
+        From IT Support, to the approvers and whoever raised the quote, with
+        the person who pressed Email copied and answering. The report is
+        attached and its verdict is in the body.
         """
         figures = verification.figures
         return await self.send(
-            sender=sender,
+            sender=self.sender,
+            cc=[copy_to] if copy_to else None,
+            reply_to=[copy_to] if copy_to else None,
             recipients=recipients,
             subject=(
                 f"Quote verification — {request.reference or request.title} — "
