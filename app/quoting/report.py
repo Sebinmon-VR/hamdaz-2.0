@@ -37,7 +37,7 @@ from typing import Final
 from app.comparison import supplier_details
 from app.models.quoting import QuoteRequest
 from app.quoting import bidpack
-from app.quoting.service import cost_checks, supplier_prices
+from app.quoting.service import cost_checks, supplier_prices, unit_warnings
 
 #: The currency the business reads money in. Zoho's base, and the second
 #: column of every figure on the report.
@@ -761,6 +761,7 @@ def _notes(request, pack, cost_rows, lines, supplier, rate, currency):
             f"Line {check.position} ({check.name}): cost {currency} {check.cost:,.2f}, "
             f"but {quoted}. Check the cost before approving."
         )
+    warnings.extend(unit_warnings(request))
     unsourced = [c.position for c in checks if not c.offers]
     if unsourced and lines:
         which = ", ".join(str(p) for p in unsourced)

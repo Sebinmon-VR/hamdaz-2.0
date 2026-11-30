@@ -55,6 +55,7 @@ from fastapi import (
     status,
 )
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.access import service as access_service
@@ -73,13 +74,28 @@ from app.core.db import get_session
 from app.core.mail import MailError
 from app.intake.graph_mail import MailReader
 from app.models.comparison import QuoteSource, SupplierQuoteItem
-from app.models.quoting import DocumentKind, QuoteAICall, QuoteRequest, QuoteStatus
+from app.models.quoting import (
+    DocumentKind,
+    QuoteAICall,
+    QuoteRequest,
+    QuoteStatus,
+    QuoteVerification,
+)
 from app.models.team import Team
 from app.models.user import User
 from app.proposals import mirror
 from app.proposals.router import get_sharepoint
 from app.proposals.sharepoint import SharePointError, SharePointProposals
-from app.quoting import bidpack, costing, filing, report_pdf, service, supplier_mail
+from app.quoting import (
+    bidpack,
+    costing,
+    filing,
+    report_pdf,
+    service,
+    supplier_mail,
+    verification,
+    verification_pdf,
+)
 from app.quoting import calculation as calc
 from app.quoting import report as report_mod
 from app.quoting import workbook as workbook_mod
@@ -117,6 +133,7 @@ from app.quoting.schemas import (
     QuoteSummaryOut,
     ReviewIn,
     ReviewOut,
+    SubmitIn,
     SupplierChoiceIn,
     SupplierDetailsFormOut,
     SupplierDetailsOut,
@@ -124,6 +141,8 @@ from app.quoting.schemas import (
     SupplierQuoteRowOut,
     TaskQuoteIn,
     TypedSupplierQuotesIn,
+    VerificationOut,
+    VerificationStateOut,
 )
 from app.quoting.service import QuoteError, QuoteNotFoundError, QuotePermissionError
 from app.quoting.storage import DriveError, QuoteDrive
@@ -246,11 +265,16 @@ async def _out(
     # retyped, rather than marking up a converted cost and drifting a cent.
     sources = service.supplier_prices(request)
     zoho_fx = service.zoho_fx_for(request)
+    rows = service.supplier_rows(request)
     for out in body.items:
         found = sources.get(str(out.id))
         if found is not None:
             out.supplier_unit_price, out.supplier_currency = found
         out.zoho_fx = zoho_fx.get(str(out.id))
+        # Their row as written, so the editor can convert their unit (a
+        # 1000 m roll) into the line's (meters) and cost it from that.
+        for key, value in rows.get(str(out.id), {}).items():
+            setattr(out, key, value)
 
     # The automatic reading of import / export beside what the person said,
     # so the form can show "we read this as an import, because…" next to the
@@ -1035,6 +1059,272 @@ async def costing_report_pdf(
             "Cache-Control": "no-store",
         },
     )
+
+
+# ── the second check ──────────────────────────────────────────────────
+
+
+class _CheckNotSetUpError(Exception):
+    """The quote_verifications table is not there yet: migration f8c1d4a2b9e6."""
+
+
+_NOT_SET_UP = (
+    "Quote verification isn't set up on this server yet: the database migration "
+    "f8c1d4a2b9e6 has not been run."
+)
+
+
+async def _latest_check(session: AsyncSession, request_id: uuid.UUID) -> QuoteVerification | None:
+    try:
+        async with session.begin_nested():
+            return await session.scalar(
+                select(QuoteVerification)
+                .where(QuoteVerification.request_id == request_id)
+                .order_by(QuoteVerification.created_at.desc())
+                .limit(1)
+            )
+    except DBAPIError as exc:
+        raise _CheckNotSetUpError() from exc
+
+
+async def _run_check(
+    session: AsyncSession,
+    request: QuoteRequest,
+    *,
+    user: User,
+    zoho: ZohoBooks,
+    model: Any,
+    drive: QuoteDrive | None = None,
+) -> QuoteVerification:
+    """Check the quote now and keep the check. The model calls are filed
+    against the quote whether or not the check could be kept: they were paid."""
+    report = await _report(request, zoho)
+    row, calls = await verification.run(
+        request, report, user=user, model=model, settings=get_settings(), drive=drive
+    )
+    _keep_ai_calls(session, request, user, "verification", calls)
+    try:
+        async with session.begin_nested():
+            session.add(row)
+            await session.flush()
+    except DBAPIError as exc:
+        raise _CheckNotSetUpError() from exc
+    return row
+
+
+async def _current_check(
+    session: AsyncSession,
+    request: QuoteRequest,
+    *,
+    user: User,
+    zoho: ZohoBooks,
+    model: Any,
+    drive: QuoteDrive | None = None,
+) -> QuoteVerification:
+    """The latest check, when the figures are still the ones it read; else a new one."""
+    latest = await _latest_check(session, request.id)
+    if latest is not None and verification.is_current(latest, request):
+        return latest
+    return await _run_check(session, request, user=user, zoho=zoho, model=model, drive=drive)
+
+
+async def _may_check(session: AsyncSession, request: QuoteRequest, user: User, roles) -> bool:
+    """Whoever works the quote, and whoever can approve it."""
+    if service.may_add_documents(request, user=user, roles=set(roles)):
+        return True
+    allowed, _ = await service.may_approve(session, request, user=user, roles=roles)
+    return allowed
+
+
+def _check_out(row: QuoteVerification, request: QuoteRequest) -> VerificationOut:
+    findings = row.findings or []
+    return VerificationOut(
+        id=row.id,
+        created_at=row.created_at,
+        revision=row.revision,
+        verdict=row.verdict,
+        summary=row.summary,
+        checks=row.checks or [],
+        findings=findings,
+        figures=row.figures or {},
+        ai_summary=row.ai_summary,
+        ai_model=row.ai_model,
+        ai_note=row.ai_note,
+        cost_usd=row.cost_usd or Decimal(0),
+        checked_by=row.checked_by.display_name if row.checked_by else None,
+        current=verification.is_current(row, request),
+        errors=sum(1 for f in findings if f.get("severity") == verification.ERROR),
+        warnings=sum(1 for f in findings if f.get("severity") == verification.WARN),
+        sent_anyway_by=row.sent_anyway_by.display_name if row.sent_anyway_by else None,
+        sent_anyway_at=row.sent_anyway_at,
+        emailed_at=row.emailed_at,
+        emailed_to=row.emailed_to,
+    )
+
+
+async def _check_state(
+    session: AsyncSession,
+    request: QuoteRequest,
+    row: QuoteVerification | None,
+    *,
+    user: User,
+    roles,
+    model: Any,
+) -> VerificationStateOut:
+    settings = get_settings()
+    return VerificationStateOut(
+        latest=_check_out(row, request) if row is not None else None,
+        may_run=await _may_check(session, request, user, roles),
+        ai_enabled=bool(settings.quote_check_ai and getattr(model, "can_see", False)),
+        ai_model=settings.quote_check_model,
+    )
+
+
+@router.get(
+    "/{request_id}/verification",
+    response_model=VerificationStateOut,
+    summary="The latest check of the cost sheet against the supplier quotes",
+)
+async def read_verification(
+    request_id: uuid.UUID,
+    user: CurrentUser,
+    roles: CurrentRoles,
+    session: Session,
+    model: Model,
+) -> VerificationStateOut:
+    """The last check as it was stored, and whether the quote has changed since."""
+    request = await _load(session, request_id)
+    try:
+        row = await _latest_check(session, request.id)
+    except _CheckNotSetUpError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _NOT_SET_UP) from exc
+    return await _check_state(session, request, row, user=user, roles=roles, model=model)
+
+
+@router.post(
+    "/{request_id}/verification",
+    response_model=VerificationStateOut,
+    summary="Check the cost sheet against the supplier quotes now",
+)
+async def run_verification(
+    request_id: uuid.UUID,
+    user: CurrentUser,
+    roles: CurrentRoles,
+    session: Session,
+    zoho: Zoho,
+    model: Model,
+    drive: Drive,
+    fresh: Annotated[bool, Query(description="Run again even when nothing changed")] = False,
+) -> VerificationStateOut:
+    """Our code recalculates the cost sheet and Claude Haiku reads the
+    supplier's documents beside it. Without ``fresh``, a check of the same
+    figures is returned rather than paid for twice."""
+    request = await _load(session, request_id)
+    if not await _may_check(session, request, user, roles):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Only the people working this quote and its approvers can run the check.",
+        )
+    try:
+        row = (
+            await _run_check(session, request, user=user, zoho=zoho, model=model, drive=drive)
+            if fresh
+            else await _current_check(
+                session, request, user=user, zoho=zoho, model=model, drive=drive
+            )
+        )
+    except _CheckNotSetUpError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _NOT_SET_UP) from exc
+    logger.info("quote %s verified by %s: %s", request.id, user.email, row.verdict)
+    return await _check_state(session, request, row, user=user, roles=roles, model=model)
+
+
+@router.get(
+    "/{request_id}/verification.pdf",
+    summary="The verification report as a PDF",
+    response_class=Response,
+    responses={200: {"content": {verification_pdf.PDF_TYPE: {}}}},
+)
+async def verification_report_pdf(
+    request_id: uuid.UUID,
+    user: CurrentUser,
+    session: Session,
+) -> Response:
+    """The latest check as the page it is mailed as: what was checked then."""
+    request = await _load(session, request_id)
+    try:
+        row = await _latest_check(session, request.id)
+    except _CheckNotSetUpError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _NOT_SET_UP) from exc
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This quote hasn't been checked yet.")
+    name = verification_pdf.filename_for(request)
+    logger.info("verification report for quote %s downloaded by %s", request_id, user.email)
+    return Response(
+        content=verification_pdf.render(row),
+        media_type=verification_pdf.PDF_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post(
+    "/{request_id}/verification/email",
+    response_model=VerificationStateOut,
+    summary="Email the verification report to the approvers and the requester",
+)
+async def email_verification(
+    request_id: uuid.UUID,
+    user: CurrentUser,
+    roles: CurrentRoles,
+    session: Session,
+    mailer: Mailer,
+    model: Model,
+) -> VerificationStateOut:
+    """The latest check's report, from the sender's own mailbox, to whoever can
+    approve the quote and whoever raised it — not to the sender."""
+    request = await _load(session, request_id)
+    if not await _may_check(session, request, user, roles):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Only the people working this quote and its approvers can send the report.",
+        )
+    try:
+        row = await _latest_check(session, request.id)
+    except _CheckNotSetUpError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _NOT_SET_UP) from exc
+    if row is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Run the check first.")
+    if not verification.is_current(row, request):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The quote has changed since this check. Run it again before sending the report.",
+        )
+    if not get_settings().notify_by_email:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Email is switched off on this server.")
+    people = await service.approvers_to_notify(session, request.team_id)
+    recipients = _addresses(*people, request.created_by, request.assigned_to, without=user.id)
+    if not recipients:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Nobody else is on this quote to send the report to."
+        )
+    try:
+        await mailer.send_verification(
+            request,
+            recipients,
+            link=_quote_link(request),
+            verification=row,
+            sender=user.entra_object_id or "",
+        )
+    except MailError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"The email didn't go: {exc}") from exc
+    row.emailed_at = datetime.now(UTC)
+    row.emailed_to = ", ".join(recipients)[:2000]
+    await session.flush()
+    logger.info("verification report for quote %s emailed by %s", request.id, user.email)
+    return await _check_state(session, request, row, user=user, roles=roles, model=model)
 
 
 _ETAG_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
@@ -2503,10 +2793,12 @@ async def _notify_approvers(
     report=None,
     drive: QuoteDrive | None = None,
     mail: MailReader | None = None,
+    checked: QuoteVerification | None = None,
 ) -> None:
     """Tell the people who can decide it that it is waiting, with the selling
-    & costing report attached so the case is in their hands with the ask, and
-    the supplier's own emails, formatted in the body and attached whole."""
+    & costing report attached so the case is in their hands with the ask, the
+    verification report beside it, and the supplier's own emails, formatted in
+    the body and attached whole."""
     people = await service.approvers_to_notify(session, request.team_id)
     emails = await _supplier_emails(request, drive, mail)
     chosen = next(
@@ -2530,6 +2822,7 @@ async def _notify_approvers(
             report=report,
             supplier_emails=emails,
             supplier=details,
+            verification=checked,
         ),
         stamp=True,
     )
@@ -2547,14 +2840,54 @@ async def submit(
     zoho: Zoho,
     drive: Drive,
     mail: Mailbox,
+    model: Model,
+    payload: SubmitIn | None = None,
 ) -> QuoteRequestOut:
     """Hand it to the approvers, and tell them so.
 
-    The people who can decide it are emailed a link straight to the quote and
-    the selling & costing report as a PDF. Not the requester, even when they
-    are also an approver — nobody needs mail about the thing they just did.
+    The people who can decide it are emailed a link straight to the quote,
+    the selling & costing report and the verification report as PDFs. Not the
+    requester, even when they are also an approver — nobody needs mail about
+    the thing they just did.
+
+    **The quote is checked first.** The latest check is used when the figures
+    are still the ones it read; otherwise it is run now. Mistakes it found
+    stop the send with a 409 unless ``send_anyway`` says the sender has read
+    them, and the report then records who sent it on.
     """
     request = await _load(session, request_id)
+    try:
+        service.require_editable(request, user=user, roles=roles)
+        missing = service.why_not_submit(request)
+        if missing is not None:
+            raise QuoteError(missing)
+    except QuoteError as exc:
+        raise _translate(exc) from exc
+
+    checked = None
+    try:
+        checked = await _current_check(
+            session, request, user=user, zoho=zoho, model=model, drive=drive
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - a check that cannot run never stops a send
+        logger.exception("quote %s could not be verified before sending", request.id)
+    if checked is not None:
+        mistakes = verification.errors(checked)
+        if mistakes and not (payload and payload.send_anyway):
+            # Kept, though the send is refused: it was run and paid for, and
+            # it is what the sender reads next.
+            await session.commit()
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"The check found {len(mistakes)} mistake{'s' if len(mistakes) > 1 else ''}. "
+                f"Fix {'them' if len(mistakes) > 1 else 'it'} first, or send it anyway.",
+            )
+        if mistakes:
+            checked.sent_anyway_by_id, checked.sent_anyway_by = user.id, user
+            checked.sent_anyway_at = datetime.now(UTC)
+
     try:
         await service.submit(session, request, user=user, roles=roles)
     except QuoteError as exc:
@@ -2577,7 +2910,14 @@ async def submit(
     except Exception:  # noqa: BLE001 - the approvers are still told
         logger.exception("costing report for quote %s could not be built", request.id)
     await _notify_approvers(
-        session, mailer, request, without=user.id, report=report, drive=drive, mail=mail
+        session,
+        mailer,
+        request,
+        without=user.id,
+        report=report,
+        drive=drive,
+        mail=mail,
+        checked=checked,
     )
     return await _out(session, request, user=user, roles=roles)
 

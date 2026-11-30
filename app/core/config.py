@@ -469,6 +469,17 @@ class Settings(BaseSettings):
     #: for before asking, in seconds.
     it_support_file_wait_seconds: float = 8.0
 
+    # ── quote verification ─────────────────────────────────────────────
+    #: The second check before a quote goes for approval: our code
+    #: recalculates the cost sheet, and this model reads the supplier's own
+    #: documents beside it (app/quoting/verification.py). Haiku 5.5 is the
+    #: user's choice (2026-11-30), for cost: well under a cent a check.
+    quote_check_model: str = "claude-haiku-5-5"
+    #: Off leaves the check to our own recalculation alone.
+    quote_check_ai: bool = True
+    #: Haiku reads PDFs page by page; a slow answer must not hold up a send.
+    quote_check_timeout_seconds: float = 90.0
+
     # ── enquiry analysis ───────────────────────────────────────────────
     #: The Claude model that reads a tender's documents and looks new items up
     #: on the web, through ANTHROPIC_API_KEY (the user's choice, 2026-10-06,

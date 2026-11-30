@@ -712,11 +712,17 @@ class QuoteRequestItem(Base, UUIDPrimaryKey, Timestamped):
 
     #: What this line costs the business, when it came from a supplier quote.
     #: Kept so margin is visible while the quote is being reviewed.
-    cost_rate: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    #: Eight places: a cost per meter off a price per 1000 m roll, cut to four,
+    #: lost AED 0.09 over 2,000 m (8.939412 → 8.9394).
+    cost_rate: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
     #: Which supplier line this was priced from, when it came from one.
     source_supplier_quote_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("supplier_quotes.id", ondelete="SET NULL")
     )
+    #: How many of this line's unit make one of the supplier's: 1000 when they
+    #: price a 1000 m roll and the line sells meters. Their price is divided by
+    #: it everywhere it is used. Null: the line is in the supplier's own unit.
+    units_per_supplier_unit: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
 
     request: Mapped[QuoteRequest] = relationship(back_populates="items")
 
@@ -1165,3 +1171,60 @@ class QuoteAICall(Base, UUIDPrimaryKey, Timestamped):
     )
 
     user: Mapped[User | None] = relationship(lazy="joined")
+
+
+class QuoteVerification(Base, UUIDPrimaryKey, Timestamped):
+    """One second check of a quote's cost sheet against its supplier quotes.
+
+    Our code recalculates every figure; a second model (Claude Haiku) reads
+    the supplier's own documents beside the cost sheet and says what it saw.
+    Stored whole, figures and all, so the report printed from it is what was
+    checked even after the quote has changed. ``fingerprint`` is a hash of
+    the figures the check read, so a later edit shows the check as out of date.
+
+    Appended, never edited, save the two marks a send leaves on it: who sent
+    the quote on with mistakes still open, and when the report was emailed.
+    """
+
+    __tablename__ = "quote_verifications"
+    __table_args__ = (Index("ix_quote_verifications_request", "request_id", "created_at"),)
+
+    request_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("quote_requests.id", ondelete="CASCADE"), nullable=False
+    )
+    #: The quote's pass when it was checked.
+    revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: ok, check, problem.
+    verdict: Mapped[str] = mapped_column(String(20), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    #: What was checked: [{key, label, status, detail}].
+    checks: Mapped[list] = mapped_column(JSONB, nullable=False)
+    #: What it found: [{severity, line, title, detail, source}].
+    findings: Mapped[list] = mapped_column(JSONB, nullable=False)
+    #: The figures it read, line by line and in total, for the report.
+    figures: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    #: The model's own words; null when it was not asked or did not answer.
+    ai_summary: Mapped[str | None] = mapped_column(Text)
+    #: "anthropic:claude-haiku-5-5", when a model answered.
+    ai_model: Mapped[str | None] = mapped_column(String(120))
+    #: Why there is no model review, when there is none.
+    ai_note: Mapped[str | None] = mapped_column(Text)
+    cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6), default=Decimal(0), server_default=text("0"), nullable=False
+    )
+    checked_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    #: Sent for approval with mistakes still open, and by whom.
+    sent_anyway_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    sent_anyway_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    emailed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    emailed_to: Mapped[str | None] = mapped_column(Text)
+
+    checked_by: Mapped[User | None] = relationship(foreign_keys=[checked_by_id], lazy="joined")
+    sent_anyway_by: Mapped[User | None] = relationship(
+        foreign_keys=[sent_anyway_by_id], lazy="joined"
+    )

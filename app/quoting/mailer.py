@@ -23,8 +23,8 @@ from typing import Any
 
 from app.comparison import supplier_details
 from app.core.mail import Attachment, GraphMailer
-from app.models.quoting import QuoteComment, QuoteRequest, QuoteReview
-from app.quoting import report_pdf, supplier_mail, workbook
+from app.models.quoting import QuoteComment, QuoteRequest, QuoteReview, QuoteVerification
+from app.quoting import report_pdf, supplier_mail, verification_pdf, workbook
 from app.quoting.report import CostingReport
 from app.quoting.report_pdf import PDF_TYPE
 from app.quoting.workbook import XLSX_TYPE
@@ -125,6 +125,7 @@ def _body(
     report: CostingReport | None = None,
     emails: list[supplier_mail.SupplierEmail] | None = None,
     supplier: tuple[str, supplier_details.SupplierDetails] | None = None,
+    verification: QuoteVerification | None = None,
 ) -> str:
     who = request.created_by.display_name if request.created_by else "Somebody"
     rows = [
@@ -176,13 +177,50 @@ def _body(
     )
     return (
         f"<p>{who} has sent a quote for your approval.</p>"
-        f"<table cellpadding='0' style='border-collapse:collapse'>{cells}</table>"
+        + _verification_block(verification)
+        + f"<table cellpadding='0' style='border-collapse:collapse'>{cells}</table>"
         f"<p style='margin-top:18px'>"
         f"<a href='{link}' style='background:#1a1a1a;color:#fff;padding:10px 18px;"
         f"border-radius:6px;text-decoration:none'>Open the quote</a></p>"
         f"<p style='color:#666;font-size:12px'>{link}</p>"
         + _supplier_block(supplier)
         + _emails_block(emails or [])
+    )
+
+
+_VERDICT_COLOURS = {
+    "ok": ("#e3f4ea", "#1f6b3a"),
+    "check": ("#fdf1dc", "#8a5a00"),
+    "problem": ("#fde2e1", "#a32d2d"),
+}
+
+
+def _verification_block(verification: QuoteVerification | None) -> str:
+    """The second check's verdict, first thing in the mail: an approver who
+    reads one line should read this one. The whole report is attached."""
+    if verification is None:
+        return ""
+    background, colour = _VERDICT_COLOURS.get(verification.verdict, _VERDICT_COLOURS["check"])
+    text = html.escape(verification.summary)
+    if verification.sent_anyway_at is not None:
+        who = (
+            verification.sent_anyway_by.display_name
+            if verification.sent_anyway_by
+            else "The sender"
+        )
+        text += f" <b>{html.escape(who)} sent it anyway</b>: read the mistakes before approving."
+    mistakes = [f for f in verification.findings if f.get("severity") == "error"][:5]
+    items = "".join(
+        f"<li>{html.escape(str(f.get('title') or ''))}: "
+        f"{html.escape(str(f.get('detail') or ''))}</li>"
+        for f in mistakes
+    )
+    return (
+        f"<div style='background:{background};color:{colour};padding:10px 12px;"
+        f"border-radius:6px;margin:10px 0 14px'><b>Verification:</b> {text}"
+        + (f"<ul style='margin:6px 0 0 18px;padding:0'>{items}</ul>" if items else "")
+        + "<div style='font-size:12px;margin-top:4px'>The verification report is attached.</div>"
+        "</div>"
     )
 
 
@@ -252,6 +290,7 @@ class QuoteMailer(GraphMailer):
         report: CostingReport | None = None,
         supplier_emails: list[supplier_mail.SupplierEmail] | None = None,
         supplier: tuple[str, supplier_details.SupplierDetails] | None = None,
+        verification: QuoteVerification | None = None,
     ) -> dict[str, Any]:
         """Tell the approvers a quote is waiting, with a way straight to it.
 
@@ -289,6 +328,21 @@ class QuoteMailer(GraphMailer):
                     "sending the approval mail without it",
                     request.id,
                 )
+        if verification is not None:
+            try:
+                attachments.append(
+                    Attachment(
+                        name=verification_pdf.filename_for(request),
+                        content=verification_pdf.render(verification),
+                        content_type=PDF_TYPE,
+                    )
+                )
+            except Exception:  # noqa: BLE001 — see the docstring.
+                logger.exception(
+                    "verification report for quote %s could not be rendered; "
+                    "sending the approval mail without it",
+                    request.id,
+                )
         if _is_bid(request):
             try:
                 attachments.append(
@@ -321,8 +375,48 @@ class QuoteMailer(GraphMailer):
             sender=request.created_by.entra_object_id if request.created_by else "",
             recipients=recipients,
             subject=_subject(request),
-            html=_body(request, link, report, supplier_emails, supplier),
+            html=_body(request, link, report, supplier_emails, supplier, verification),
             attachments=attachments or None,
+        )
+
+    async def send_verification(
+        self,
+        request: QuoteRequest,
+        recipients: list[str],
+        *,
+        link: str,
+        verification: QuoteVerification,
+        sender: str,
+    ) -> dict[str, Any]:
+        """The verification report on its own, after a check run again.
+
+        Sent as the person who pressed Email, to the approvers and whoever
+        raised the quote, with the report attached and its verdict in the body.
+        """
+        figures = verification.figures
+        return await self.send(
+            sender=sender,
+            recipients=recipients,
+            subject=(
+                f"Quote verification — {request.reference or request.title} — "
+                f"{request.customer_name}"
+            ),
+            html=(
+                f"<p>The verification of the quote for "
+                f"<b>{html.escape(request.customer_name)}</b> "
+                f"({html.escape(str(figures.get('currency') or ''))} "
+                f"{html.escape(str(figures.get('total') or ''))}, "
+                f"pass {verification.revision}).</p>"
+                + _verification_block(verification)
+                + _link_block(link, "Open the quote")
+            ),
+            attachments=[
+                Attachment(
+                    name=verification_pdf.filename_for(request),
+                    content=verification_pdf.render(verification),
+                    content_type=PDF_TYPE,
+                )
+            ],
         )
 
     async def send_decision(

@@ -51,6 +51,9 @@ class ItemIn(BaseModel):
     #: What the line costs us, so margin is visible during review.
     cost_rate: Decimal | None = Field(default=None, ge=0)
     source_supplier_quote_id: uuid.UUID | None = None
+    #: How many of this line's unit make one of the supplier's (1 Rolls =
+    #: 1000 Meter → 1000). Null when the line is in the supplier's own unit.
+    units_per_supplier_unit: Decimal | None = Field(default=None, gt=0)
 
 
 class ChargeChange(BaseModel):
@@ -347,6 +350,15 @@ class ItemOut(ItemIn):
     #: line typed by hand. Set by the router, not read off the row.
     supplier_unit_price: Decimal | None = None
     supplier_currency: str | None = None
+    #: The supplier's own row, as they wrote it — their unit ("Rolls"), how
+    #: many they quoted, their price for one — and that price in the quote's
+    #: currency, unrounded, for the editor to divide by a units conversion.
+    #: Set whenever the line pairs with a row, even when ``supplier_unit_price``
+    #: is withheld because the units differ and no conversion is given.
+    supplier_unit: str | None = None
+    supplier_quantity: Decimal | None = None
+    supplier_pack_price: Decimal | None = None
+    supplier_pack_cost: Decimal | None = None
     #: Zoho's rate for the quote's currency in AED ("3.672501") when this line
     #: is priced in Zoho's order — bought in AED on a quote in another
     #: currency; null otherwise. See ``service.zoho_price``.
@@ -1350,3 +1362,68 @@ class AIUsageOut(BaseModel):
     #: Calls Claude answered, which are billed, and calls the free tiers did.
     paid_calls: int
     free_calls: int
+
+
+# ── the second check ────────────────────────────────────────────────────
+
+
+class VerificationCheckOut(BaseModel):
+    key: str
+    label: str
+    #: pass, warn, fail, skip.
+    status: str
+    detail: str
+
+
+class VerificationFindingOut(BaseModel):
+    #: error (a mistake), warn (to check), info (a note).
+    severity: str
+    title: str
+    detail: str
+    line: int | None = None
+    #: system: our recalculation; ai: the second model's reading.
+    source: str = "system"
+
+
+class VerificationOut(BaseModel):
+    """One check of the cost sheet against the supplier quotes, as stored."""
+
+    id: uuid.UUID
+    created_at: datetime
+    revision: int
+    #: ok, check, problem.
+    verdict: str
+    summary: str
+    checks: list[VerificationCheckOut]
+    findings: list[VerificationFindingOut]
+    #: The cost sheet as it was read: totals and a row per line, money as
+    #: decimal strings — see ``verification._figures``.
+    figures: dict[str, Any]
+    ai_summary: str | None = None
+    ai_model: str | None = None
+    ai_note: str | None = None
+    cost_usd: Decimal
+    checked_by: str | None = None
+    #: The quote's figures are still the ones checked.
+    current: bool
+    errors: int
+    warnings: int
+    sent_anyway_by: str | None = None
+    sent_anyway_at: datetime | None = None
+    emailed_at: datetime | None = None
+    emailed_to: str | None = None
+
+
+class VerificationStateOut(BaseModel):
+    latest: VerificationOut | None = None
+    #: Whether this person may run the check or email the report.
+    may_run: bool
+    #: Whether the second model is configured; our recalculation always runs.
+    ai_enabled: bool
+    ai_model: str
+
+
+class SubmitIn(BaseModel):
+    """Send for approval. ``send_anyway`` acknowledges mistakes the check found."""
+
+    send_anyway: bool = False

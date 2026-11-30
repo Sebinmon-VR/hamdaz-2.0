@@ -447,6 +447,11 @@ def set_items(request: QuoteRequest, items: list[dict[str, Any]]) -> None:
                 Decimal(str(item["cost_rate"])) if item.get("cost_rate") is not None else None
             ),
             source_supplier_quote_id=item.get("source_supplier_quote_id"),
+            units_per_supplier_unit=(
+                Decimal(str(item["units_per_supplier_unit"]))
+                if item.get("units_per_supplier_unit")
+                else None
+            ),
         )
         for position, item in enumerate(items)
     ]
@@ -476,6 +481,7 @@ def _item_row(item: QuoteRequestItem) -> dict[str, Any]:
         "brand": item.brand, "unit": item.unit, "quantity": item.quantity, "rate": item.rate,
         "discount": item.discount, "cost_rate": item.cost_rate,
         "source_supplier_quote_id": item.source_supplier_quote_id,
+        "units_per_supplier_unit": item.units_per_supplier_unit,
     }
 
 
@@ -817,15 +823,18 @@ def supplier_prices(request: QuoteRequest) -> dict[str, tuple[Decimal, str]]:
 _Source = tuple[Decimal, str, Decimal | None]
 
 
-def _supplier_prices_by_line(request: QuoteRequest) -> dict[int, _Source]:
-    """``supplier_prices`` keyed by the line object — a line not yet flushed
-    has no id, and every such line would share one key — with the offer's
-    rate, which the comparison holds even when the quote has lost its own."""
+_Row = tuple[QuoteRequestItem, SupplierQuoteItem, SupplierQuote, Decimal | None]
+
+
+def _supplier_rows_by_line(request: QuoteRequest) -> dict[int, _Row]:
+    """Each line (keyed by the object) with its row on its supplier's
+    document, the offer, and the offer's rate — one of theirs in ours, when
+    the comparison is in our currency."""
     if request.comparison is None:
         return {}
     quotes = {str(q.id): q for q in request.comparison.quotes}
     in_ours = (request.comparison.currency or "").upper() == (request.currency or "").upper()
-    out: dict[int, _Source] = {}
+    out: dict[int, _Row] = {}
     by_source: dict[str, list[QuoteRequestItem]] = {}
     for item in sorted(request.items, key=lambda i: i.position or 0):
         if item.source_supplier_quote_id is not None:
@@ -844,8 +853,113 @@ def _supplier_prices_by_line(request: QuoteRequest) -> dict[int, _Source]:
         offer_rate = quote.fx_rate if in_ours and quote.fx_rate and quote.fx_rate > 0 else None
         for mine, row in pairs:
             if row.unit_price is not None:
-                out[id(mine)] = (row.unit_price, quote.currency.upper(), offer_rate)
+                out[id(mine)] = (mine, row, quote, offer_rate)
     return out
+
+
+#: Units by what they measure. A length and a pack are not the same thing
+#: counted twice: Norden's AED 32,830 is one 1000 m roll, and times 2,000
+#: meters it printed AED 65,660,000 as the supplier's figure (6000155748).
+#: Counts and packs are one family on purpose — "Nos" against a supplier's
+#: "Box" is usually the same thing labelled loosely, and is left alone.
+_UNIT_KINDS: Final = {
+    "length": {"m", "mtr", "mtrs", "meter", "meters", "metre", "metres", "lm", "rm",
+               "rmt", "km", "ft", "feet", "foot", "yd", "yds", "yard", "yards", "lmt"},
+    "weight": {"kg", "kgs", "kilogram", "kilograms", "g", "gm", "gms", "gram", "grams",
+               "ton", "tons", "tonne", "tonnes", "lb", "lbs"},
+    "volume": {"l", "lt", "ltr", "ltrs", "litre", "litres", "liter", "liters", "ml", "gal",
+               "gallon", "gallons"},
+    "area": {"m2", "sqm", "sq.m", "sqmt", "sqft", "sq.ft", "ft2"},
+    "discrete": {"no", "nos", "no.", "nos.", "number", "numbers", "ea", "each", "pc", "pcs",
+                 "piece", "pieces", "unit", "units", "set", "sets", "lot", "lots", "roll",
+                 "rolls", "reel", "reels", "drum", "drums", "coil", "coils", "spool", "spools",
+                 "box", "boxes", "bx", "carton", "cartons", "ctn", "ctns", "pack", "packs",
+                 "pkt", "pkts", "packet", "packets", "pallet", "pallets", "bag", "bags",
+                 "case", "cases", "pair", "pairs", "kit", "kits", "bundle", "bundles"},
+}
+
+
+def _unit_kind(unit: str | None) -> str | None:
+    word = re.sub(r"\s+", "", (unit or "").casefold())
+    return next((kind for kind, words in _UNIT_KINDS.items() if word in words), None)
+
+
+def units_differ(ours: str | None, theirs: str | None) -> bool:
+    """Whether a line's unit measures something else than the supplier's — a
+    meter against a roll — so their price is not a price per one of ours."""
+    a, b = _unit_kind(ours), _unit_kind(theirs)
+    return a is not None and b is not None and a != b
+
+
+def _tidy(value: Decimal) -> Decimal:
+    """To eight places, without the trailing zeros: 32.83, not 32.83000000."""
+    value = value.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP).normalize()
+    return value.quantize(Decimal(1)) if value.as_tuple().exponent > 0 else value
+
+
+def _per_our_unit(item: QuoteRequestItem, price: Decimal) -> Decimal:
+    """The supplier's price for one of the line's units."""
+    factor = item.units_per_supplier_unit
+    if factor is None or factor <= 0 or factor == 1:
+        return price
+    return _tidy(price / factor)
+
+
+def _supplier_prices_by_line(request: QuoteRequest) -> dict[int, _Source]:
+    """``supplier_prices`` keyed by the line object — a line not yet flushed
+    has no id, and every such line would share one key — with the offer's
+    rate, which the comparison holds even when the quote has lost its own.
+
+    The price is per one of the *line's* units: divided by its conversion
+    when it has one. A line in another kind of unit than the supplier's
+    (meters against rolls) with no conversion has no supplier price at all —
+    multiplying their price per roll by a quantity in meters is the one
+    figure that is certainly wrong."""
+    out: dict[int, _Source] = {}
+    for key, (mine, row, quote, offer_rate) in _supplier_rows_by_line(request).items():
+        if mine.units_per_supplier_unit is None and units_differ(mine.unit, row.unit):
+            continue
+        out[key] = (_per_our_unit(mine, row.unit_price), quote.currency.upper(), offer_rate)
+    return out
+
+
+def supplier_rows(request: QuoteRequest) -> dict[str, dict[str, Any]]:
+    """By line id, the supplier's row as they wrote it, for the editor: their
+    unit, quantity and price for one, and that price in the quote's currency
+    (unrounded), which a units conversion divides to give the line's cost."""
+    out: dict[str, dict[str, Any]] = {}
+    for mine, row, quote, offer_rate in _supplier_rows_by_line(request).values():
+        if mine.id is None:
+            continue
+        out[str(mine.id)] = {
+            "supplier_unit": row.unit,
+            "supplier_quantity": row.quantity,
+            "supplier_pack_price": row.unit_price,
+            "supplier_pack_cost": _their_price_in_ours(
+                request, quote, row.unit_price, offer_rate
+            ),
+        }
+    return out
+
+
+def _their_price_in_ours(
+    request: QuoteRequest, quote: SupplierQuote, price: Decimal, offer_rate: Decimal | None
+) -> Decimal | None:
+    """A supplier's price in the quote's currency, unrounded — at the rate the
+    line is costed at: Zoho's for an AED offer on a quote in another currency
+    (the rate ``zoho_price`` checks the cost against), else the quote's, else
+    the offer's."""
+    theirs = (quote.currency or "").upper()
+    ours = (request.currency or "").upper()
+    if not theirs or theirs == ours:
+        return price
+    if theirs == ZOHO_BASE and (fx := _zoho_fx(request, theirs, offer_rate)) is not None:
+        return _tidy(price / fx)
+    if request.fx_rate and request.fx_rate > 0:
+        return _tidy(price / request.fx_rate)
+    if quote.fx_rate and quote.fx_rate != 1:
+        return _tidy(price * quote.fx_rate)
+    return None
 
 
 #: Zoho Books' base currency. An item's price in Zoho is in this currency, and
@@ -893,14 +1007,18 @@ def _zoho_fx(request: QuoteRequest, theirs: str, offer_rate: Decimal | None) -> 
 def zoho_fx_for(request: QuoteRequest) -> dict[str, Decimal]:
     """By line id, the rate a line is priced at in Zoho's order — for the
     editor, which prices the same way as a margin is typed."""
-    sources = _supplier_prices_by_line(request)
+    # From the rows, not the prices: a line still waiting for its units
+    # conversion has no supplier price yet, and the editor needs the rate to
+    # cost it the moment the conversion is typed.
+    rows = _supplier_rows_by_line(request)
     ours = (request.currency or "").upper()
     out: dict[str, Decimal] = {}
     for item in request.items:
-        found = sources.get(id(item))
-        if found is None or found[1] != ZOHO_BASE or ours == ZOHO_BASE:
+        found = rows.get(id(item))
+        theirs = (found[2].currency or "").upper() if found is not None else ""
+        if found is None or theirs != ZOHO_BASE or ours == ZOHO_BASE:
             continue
-        fx = _zoho_fx(request, found[1], found[2])
+        fx = _zoho_fx(request, theirs, found[3])
         if fx is not None:
             out[str(item.id)] = fx
     return out
@@ -935,6 +1053,7 @@ def zoho_price(
     # Still the supplier's price, converted: to four places now, to the cent
     # on a quote costed before that changed.
     if fx is None or item.cost_rate not in (
+        _tidy(unit / fx),
         _cost(unit / fx),
         (unit / fx).quantize(_PRICE, rounding=ROUND_HALF_UP),
     ):
@@ -1007,11 +1126,17 @@ def cost_checks(request: QuoteRequest) -> list[CostCheck]:
     """
     quotes = list(request.comparison.quotes) if request.comparison is not None else []
     linked = supplier_prices(request)
+    rows = _supplier_rows_by_line(request)
     by_id = {str(q.id): q for q in quotes}
     out: list[CostCheck] = []
     for position, item in enumerate(sorted(request.items, key=lambda i: i.position or 0), 1):
         cost = item.cost_rate
         if cost is None or cost <= 0:
+            continue
+        if id(item) in rows and str(item.id) not in linked:
+            # In another unit than its supplier's, with no conversion: their
+            # price per roll against our cost per meter says nothing. Called
+            # out by ``unit_warnings`` instead.
             continue
         candidates: list[tuple[SupplierQuote, Decimal]] = []
         source = by_id.get(str(item.source_supplier_quote_id or ""))
@@ -1035,6 +1160,49 @@ def cost_checks(request: QuoteRequest) -> list[CostCheck]:
         else:
             if offers or not candidates:
                 out.append(CostCheck(position, item.name, cost, tuple(offers)))
+    return out
+
+
+def _qty(value: Decimal) -> str:
+    if value == value.to_integral():
+        return f"{value.normalize():,f}"
+    return f"{value:,.4f}".rstrip("0")
+
+
+def unit_warnings(request: QuoteRequest) -> list[str]:
+    """Lines whose unit is not their supplier's.
+
+    With no conversion, the supplier's price cannot be read against the line
+    at all — a price per 1000 m roll is not a price per meter — so the cost
+    was worked out by hand and nothing checks it. With one, a line that buys
+    fewer of the supplier's units than they quoted may be under their minimum
+    order: Norden quoted 10 rolls (MOQ 10,000 m) for a line of 2,000 m."""
+    out: list[str] = []
+    rows = _supplier_rows_by_line(request)
+    for position, item in enumerate(sorted(request.items, key=lambda i: i.position or 0), 1):
+        found = rows.get(id(item))
+        if found is None:
+            continue
+        _, row, quote, _ = found
+        theirs, ours = (row.unit or "").strip(), (item.unit or "").strip()
+        factor = item.units_per_supplier_unit
+        if factor is None or factor <= 0:
+            if units_differ(ours, theirs):
+                out.append(
+                    f"Line {position}: sold per {ours}, but {quote.supplier_name} prices per "
+                    f"{theirs} ({quote.currency} {row.unit_price:,.2f} each). Set how many "
+                    f"{ours} make one {theirs} on the line, so the cost comes from their "
+                    f"price instead of being worked out by hand."
+                )
+            continue
+        bought = (item.quantity or Decimal(0)) / factor
+        if row.quantity and bought < row.quantity:
+            out.append(
+                f"Line {position}: {_qty(item.quantity or Decimal(0))} {ours} is "
+                f"{_qty(bought)} {theirs}, but {quote.supplier_name} quoted "
+                f"{_qty(row.quantity)} {theirs}. Confirm they will sell {_qty(bought)} "
+                f"(minimum order) before approving."
+            )
     return out
 
 
@@ -1464,22 +1632,28 @@ def restate_at_offer_rate(
     )
     if first is not None:
         line, item = first
+        # Per one of the line's units: a line selling meters off a supplier's
+        # price per roll is costed at their price ÷ its conversion.
+        price = _per_our_unit(line, item.unit_price)
         if line.cost_rate in (
-            _cost(item.unit_price * now),
-            (item.unit_price * now).quantize(_PRICE, rounding=ROUND_HALF_UP),
+            _tidy(price * now),
+            _cost(price * now),
+            (price * now).quantize(_PRICE, rounding=ROUND_HALF_UP),
         ):
             return False
-        was = line.cost_rate / item.unit_price
+        was = line.cost_rate / price
     elif not was or was <= 0 or was == now:
         return False
     for index, item in enumerate(lines):
         if item.cost_rate is None:
             continue
-        unit = supplier_items[index].unit_price if aligned else None
+        unit = _per_our_unit(item, supplier_items[index].unit_price) if aligned else None
         # Their own price times the rate where the lines still pair up; the
         # old cost rescaled where they do not.
         cost = unit * now if unit is not None else item.cost_rate * now / was
-        item.cost_rate = _cost(cost)
+        # A line converted from the supplier's unit keeps eight places: four,
+        # times 2,000 meters, lose fils.
+        item.cost_rate = _tidy(cost) if item.units_per_supplier_unit else _cost(cost)
     suffix = f"– {quote.supplier_name}"
     for row in request.cost_lines:
         if row.basis != "Supplier quotation" or not (row.label or "").endswith(suffix):
@@ -2196,6 +2370,11 @@ def snapshot_of(request: QuoteRequest) -> dict[str, Any]:
                 "source_supplier_quote_id": (
                     str(item.source_supplier_quote_id)
                     if item.source_supplier_quote_id
+                    else None
+                ),
+                "units_per_supplier_unit": (
+                    str(item.units_per_supplier_unit)
+                    if item.units_per_supplier_unit is not None
                     else None
                 ),
             }

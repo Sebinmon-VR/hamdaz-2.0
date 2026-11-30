@@ -100,6 +100,8 @@ class Answer:
 #: reported as costing nothing.
 CLAUDE_PRICES: Final[dict[str, tuple[Decimal, Decimal]]] = {
     "claude-haiku-4-5": (Decimal("1"), Decimal("5")),
+    # Up to 100K tokens in; beyond that $0.50 / $2.50, which no check here reaches.
+    "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.50")),
     "claude-sonnet-5": (Decimal("2"), Decimal("10")),
     "claude-sonnet-5-5": (Decimal("2"), Decimal("10")),
     "claude-opus-5": (Decimal("5"), Decimal("25")),
@@ -290,6 +292,58 @@ class TextModel:
             return None
         call.used = True
         return parsed, f"{provider.name}:{provider.model}"
+
+    async def look(
+        self,
+        *,
+        system: str,
+        text: str,
+        files: list[tuple[str, str, bytes]],
+        claude_model: str,
+        max_tokens: int = 8000,
+        label: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> Answer | None:
+        """One JSON object from Claude alone, read off several files and a text.
+
+        For a check that has to see the documents themselves — a supplier's
+        PDF beside our cost sheet — and is asked of one named model rather
+        than the first free tier that answers. ``files`` are (name, media
+        type, bytes); PDFs go as documents and images as images, before the
+        text. ``None`` when Claude is not configured, refused, or answered
+        nothing parseable; the caller carries on without it.
+        """
+        provider = next((p for p in self._providers if p.name == "anthropic"), None)
+        if provider is None:
+            return None
+        provider = replace(provider, model=claude_model)
+        blocks: list[dict[str, Any]] = []
+        for name, media_type, data in files:
+            source = {
+                "type": "base64",
+                "media_type": media_type,
+                "data": base64.standard_b64encode(data).decode(),
+            }
+            blocks.append(
+                {"type": "image", "source": source}
+                if media_type.startswith("image/")
+                else {"type": "document", "source": source, "title": name[:200]}
+            )
+        blocks.append({"type": "text", "text": text})
+        try:
+            raw, used_in, used_out = await self._ask(
+                provider, (system, blocks), max_tokens, timeout_seconds=timeout_seconds
+            )
+        except ModelError as exc:
+            logger.info("model %s declined to look: %s", provider.model, exc)
+            return None
+        call = _record(provider, label, used_in, used_out)
+        parsed = parse_json_object(raw)
+        if parsed is None:
+            logger.info("model %s answered nothing parseable", provider.model)
+            return None
+        call.used = True
+        return Answer(parsed, f"{provider.name}:{provider.model}", used_in, used_out)
 
     async def ask(
         self,
@@ -485,11 +539,14 @@ class TextModel:
         prompt: tuple[str, str | list[dict[str, Any]]],
         max_tokens: int,
         reasoning_effort: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> tuple[str, int, int]:
         """The reply's text, and the tokens it took in and gave out. The body is
         a list of content blocks only for Claude, when a file goes with it."""
         system, body = prompt
-        timeout = httpx.Timeout(self._settings.llm_timeout_seconds, connect=10.0)
+        timeout = httpx.Timeout(
+            timeout_seconds or self._settings.llm_timeout_seconds, connect=10.0
+        )
         try:
             if provider.name == "anthropic":
                 headers = {

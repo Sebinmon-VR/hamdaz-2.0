@@ -132,6 +132,7 @@ from app.models.quoting import (
     QuoteRequestItem,
     QuoteReview,
     QuoteStatus,
+    QuoteVerification,
     ReviewAction,
 )
 from app.models.role import Role, RoleScope, UserRole
@@ -283,6 +284,7 @@ __all__ = [
     "QuoteComparison",
     "QuoteRequest",
     "QuoteRequestItem",
+    "QuoteVerification",
     "QuoteReview",
     "QuoteSource",
     "QuoteStatus",
