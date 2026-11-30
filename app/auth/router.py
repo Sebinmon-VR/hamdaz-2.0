@@ -44,6 +44,11 @@ def _safe_next(value: str | None) -> str:
     return value
 
 
+def _api_page(path: str, settings: Settings) -> bool:
+    """A page this API serves itself, which a sign-in may return to."""
+    return path.startswith(f"{settings.api_prefix}/attendance/")
+
+
 def _set_cookie(
     response: Response, name: str, value: str, settings: Settings, ttl_minutes: int
 ) -> None:
@@ -86,11 +91,17 @@ async def login(
     )
     # The verifier and nonce must survive the round trip to Microsoft without
     # being visible to it, so they ride in our own signed cookie.
+    target = _safe_next(next)
+    claims = {"state": state, "nonce": nonce, "verifier": verifier, "next": target}
+    # The attendance check-in page lives on this API, not the frontend (see
+    # app/attendance/page.py), so its sign-in comes back here.
+    if _api_page(target, settings):
+        claims["back"] = "api"
     _set_cookie(
         response,
         settings.login_state_cookie_name,
         sign(
-            {"state": state, "nonce": nonce, "verifier": verifier, "next": _safe_next(next)},
+            claims,
             secret=settings.session_secret,
             ttl_minutes=settings.login_state_ttl_minutes,
             audience=LOGIN_STATE_AUDIENCE,
@@ -172,8 +183,11 @@ async def callback(
     if not user.is_active:
         return _login_failed(settings, "account_disabled")
 
+    target = _safe_next(login_state.get("next"))
+    # Relative, so it resolves against this API's own address.
+    back_here = login_state.get("back") == "api" and _api_page(target, settings)
     response = RedirectResponse(
-        f"{settings.frontend_url}{_safe_next(login_state.get('next'))}",
+        target if back_here else f"{settings.frontend_url}{target}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
     _set_cookie(

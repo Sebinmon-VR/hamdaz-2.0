@@ -22,6 +22,8 @@ from app.ariba.mailer import AribaMailer
 from app.ariba.router import router as ariba_router
 from app.ariba.worker import AribaWorker
 from app.assignment.router import router as assignment_router
+from app.attendance.page import router as attendance_page_router
+from app.attendance.router import router as attendance_router
 from app.auth.oidc import EntraOIDC
 from app.auth.router import router as auth_router
 from app.bcd.mailer import BcdMailer
@@ -375,6 +377,10 @@ def create_app() -> FastAPI:
     if AGENTS_ENABLED:  # paused: see app/agents/__init__.py
         app.include_router(agents_router, prefix=settings.api_prefix)
     app.include_router(templates_router, prefix=settings.api_prefix)
+    # The check-in page and its JSON. The page is served here, not by the
+    # frontend: see app/attendance/page.py for why.
+    app.include_router(attendance_page_router, prefix=settings.api_prefix)
+    app.include_router(attendance_router, prefix=settings.api_prefix)
     app.include_router(hr_staff_router, prefix=settings.api_prefix)
     app.include_router(hr_calendar_router, prefix=settings.api_prefix)
     app.include_router(hr_org_router, prefix=settings.api_prefix)

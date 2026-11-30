@@ -51,6 +51,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.model import AgentModel, Spent
+from app.attendance import teams as attendance_teams
 from app.comparison.extraction import QuoteExtractor
 from app.core.config import Settings
 from app.core.llm import TextModel
@@ -1483,7 +1484,11 @@ class ITSupportWorker:
         (each behind its feature switch; see ``jobs``)."""
         def bound(fn):
             return lambda chats: fn(self, chats)
-        return [("refresh work", self._refresh_work), ("notes", self._update_notes),
+        # Attendance first: a check-in link is due at a minute, and the reads
+        # below can take a while (see app/attendance/teams.py).
+        return [("attendance links", lambda chats: attendance_teams.send_links(self)),
+                ("attendance alerts", lambda chats: attendance_teams.send_alerts(self)),
+                ("refresh work", self._refresh_work), ("notes", self._update_notes),
                 ("morning brief", self._morning_briefs), ("due check-ins", self._due_check_ins),
                 ("daily asks", bound(jobs.daily_asks)), ("team briefs", bound(jobs.team_briefs)),
                 ("bcd asks", bound(jobs.bcd_asks)),

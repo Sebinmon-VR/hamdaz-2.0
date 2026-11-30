@@ -107,6 +107,17 @@ CATALOGUE: Final[tuple[Feature, ...]] = (
     Feature("leave_apply", "Apply for leave from chat",
             "People file a leave request by asking; approval stays in the app.",
             "Orders, enquiries, people", False, writes=True),
+    Feature("attendance_links", "Attendance check-in links",
+            "At each person's start time on the attendance schedule, IT Support sends them the "
+            "check-in link in Teams; a nudge if they still haven't checked in once the grace "
+            "minutes pass; and the check-out link at the end time to whoever checked in. Only "
+            "people a team manager has put on the schedule; not on leave, holidays or excused "
+            "days.", "Orders, enquiries, people", False, sends=True),
+    Feature("attendance_alerts", "Attendance alerts to team managers",
+            "A team's managers get who isn't in, who was late and who checked in from outside "
+            "the workplace once a start time's grace passes (nothing if all are in), and the "
+            "day's summary an hour after the team's last shift ends.",
+            "Orders, enquiries, people", False, sends=True),
     Feature("leave_handover", "Leave handover",
             "When someone is away, their tasks closing today or tomorrow are raised with the "
             "team's lead or manager.", "Orders, enquiries, people", False, sends=True),

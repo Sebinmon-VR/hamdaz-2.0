@@ -3,6 +3,12 @@ from app.models.agent import AgentRun, UserAgent
 from app.models.analytics import AnalyticsRun, LiveScore, UserAnalytics
 from app.models.ariba import AribaBcdFix, AribaEvent, AribaState
 from app.models.assignment import AssignmentPolicy
+from app.models.attendance import (
+    AttendanceExcuse,
+    AttendanceMark,
+    AttendanceSchedule,
+    AttendanceSite,
+)
 from app.models.base import Base
 from app.models.intake import (
     CREATING_CATEGORIES,
@@ -151,6 +157,10 @@ __all__ = [
     "ApplicationFile",
     "ApplicationStage",
     "AssignmentPolicy",
+    "AttendanceExcuse",
+    "AttendanceMark",
+    "AttendanceSchedule",
+    "AttendanceSite",
     "Base",
     "CREATING_CATEGORIES",
     "DeliveryStatus",
