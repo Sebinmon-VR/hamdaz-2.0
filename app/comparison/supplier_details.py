@@ -413,7 +413,7 @@ def suggestions_for(
     offered: dict[str, dict[str, Any]] = {}
     current = details.model_dump()
 
-    def offer(field: str, value: Any, source: str) -> None:
+    def offer(field: str, value: Any, source: str, evidence: str | None = None) -> None:
         if field not in LABELS or value in (None, "", []):
             return
         if field == "emails":
@@ -430,10 +430,20 @@ def suggestions_for(
         if field in offered or same:
             return
         offered[field] = {"value": value, "source": source}
+        if evidence:
+            offered[field]["evidence"] = evidence
 
+    document = document or {}
     where = f"the quotation{f' ({document_name})' if document_name else ''}"
-    for field, value in (document or {}).items():
-        offer(field, value, where)
+    if document.get("_read_by"):
+        # Read by the model (``app/quoting/details_reader.py``): its reading
+        # replaces the pattern reader's, and each value carries what it read.
+        model = str(document["_read_by"]).split(":")[-1]
+        where = f"{model}, reading {document.get('_from') or 'the quotation'}"
+    evidence = document.get("_evidence") or {}
+    for field, value in document.items():
+        if not field.startswith("_"):
+            offer(field, value, where, evidence.get(field))
     for field, value in terms.items():
         offer(field, value, where)
     for email in emails:

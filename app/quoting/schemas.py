@@ -652,6 +652,10 @@ class SupplierDetailsOut(BaseModel):
     #: Labels of the blank fields, in the form's order.
     missing: list[str] = Field(default_factory=list)
     may_edit: bool = False
+    #: When the details were last read by the model, and what it dropped.
+    read_by: str | None = None
+    read_at: str | None = None
+    read_dropped: list[str] = Field(default_factory=list)
 
 
 class SupplierDetailsFormOut(BaseModel):

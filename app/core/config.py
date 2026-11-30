@@ -484,6 +484,12 @@ class Settings(BaseSettings):
     #: The person who sent it is copied and is who a reply goes to. Blank
     #: sends from IT_SUPPORT_EMAIL.
     quote_mail_from: str = ""
+    #: The model that reads who a supplier is off their quotation, on the
+    #: Summary tab's "Read details with AI" (app/quoting/details_reader.py).
+    #: Haiku 5.5, the user's choice (2026-11-30) after it matched Opus on three
+    #: real quotations at a thirtieth of the cost (about 0.1–0.2 US cents a
+    #: read). Set "claude-opus-5-5" for a harder document.
+    supplier_details_model: str = "claude-haiku-5-5"
 
     # ── enquiry analysis ───────────────────────────────────────────────
     #: The Claude model that reads a tender's documents and looks new items up

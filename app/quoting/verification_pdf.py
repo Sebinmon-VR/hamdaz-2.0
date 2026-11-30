@@ -26,6 +26,7 @@ from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Space
 
 from app.models.quoting import QuoteRequest, QuoteVerification
 from app.quoting import report as report_mod
+from app.quoting import verification_charts as charts
 from app.quoting.report_pdf import (
     ADDRESS,
     AMBER,
@@ -557,6 +558,205 @@ def _documents(row: QuoteVerification) -> list[Any]:
     return out
 
 
+def _glance(row: QuoteVerification) -> list[Any]:
+    """Views 1–6: where the money goes, the margins two ways, the cost mix,
+    the discount headroom, the other offers, and the risks — drawn."""
+    figures = row.figures
+    views = figures.get("insights") or {}
+    if not views:
+        return []
+    cur = figures.get("currency") or ""
+    half = (WIDTH - 14) / 2
+    out: list[Any] = []
+    if views.get("waterfall"):
+        out += [
+            Paragraph("<b>Where the money goes</b>", _style("g_h", fontSize=8.2, leading=11)),
+            charts.waterfall(views["waterfall"], WIDTH, cur),
+            Spacer(1, 4),
+        ]
+    left: list[Any] = [
+        Paragraph("<b>Margin by line, two ways</b>", _style("g_h", fontSize=8.2, leading=11)),
+        charts.margins(figures.get("lines") or [], figures.get("walk_away"), half),
+    ]
+    right: list[Any] = []
+    if views.get("cost_mix"):
+        right += [
+            Paragraph("<b>What the landed cost is made of</b>",
+                      _style("g_h", fontSize=8.2, leading=11)),
+            charts.cost_mix(views["cost_mix"], half),
+            Spacer(1, 6),
+        ]
+    if views.get("headroom"):
+        right += [
+            Paragraph("<b>How far a discount can go</b>", _style("g_h", fontSize=8.2, leading=11)),
+            charts.headroom(views["headroom"], half, cur),
+        ]
+    pair = Table([[left, "", right]], colWidths=[half, 14, half])
+    pair.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    out += [pair, Spacer(1, 6)]
+    risks = views.get("risks") or []
+    if risks:
+        pills = [
+            _pill((r["label"][:48], LOSS_RED if r.get("level") == "high" else ROW_BLUE,
+                   LOSS_TEXT if r.get("level") == "high" else NAVY))
+            for r in risks
+        ]
+        per = 3
+        grid = [pills[i:i + per] + [""] * (per - len(pills[i:i + per]))
+                for i in range(0, len(pills), per)]
+        table = Table(grid, colWidths=[WIDTH / per] * per)
+        table.setStyle(TableStyle([
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+        ]))
+        out += [Paragraph("<b>Risks and dates</b>", _style("g_h", fontSize=8.2, leading=11)),
+                table, Spacer(1, 4)]
+    offers = views.get("offers")
+    if offers and offers.get("lines"):
+        rows: list[list[Any]] = [[
+            _head("Line"), _head("Chosen"), _head("Cheapest"), _head("Dearest"),
+        ]]
+        for o in offers["lines"]:
+            rows.append([
+                _cell(f"{o['line']} {_esc(o['name'])[:40]}", size=7.2),
+                _priced(o["chosen"], o.get("chosen_supplier")),
+                _priced(o["cheapest"], o.get("cheapest_supplier")),
+                _priced(o["dearest"], o.get("dearest_supplier")),
+            ])
+        out += [
+            Paragraph(
+                f"<b>The chosen supplier against the other {offers['suppliers'] - 1} offer(s)</b>"
+                f" · cheapest everywhere would save {_esc(cur)} {_m(offers.get('saving'))}",
+                _style("g_h", fontSize=8.2, leading=11)),
+            _table(rows, [WIDTH - 3 * 130, 130, 130, 130]),
+            Spacer(1, 4),
+        ]
+    return out
+
+
+def _priced(amount: Any, who: str | None):
+    name = _esc(who or "")[:18]
+    return _cell(f"{_m(amount)} <font color='#64727f'>{name}</font>", align="right", size=7.2)
+
+
+_OUTCOME: Final = {"won": "Won", "lost": "Lost", "open": "Open"}
+
+
+def _history(row: QuoteVerification) -> list[Any]:
+    """Views 7–10: the win chance, the customer, the same items before, and
+    the supplier's record — each with the number of quotes behind it."""
+    history = row.figures.get("history") or {}
+    if not history:
+        return []
+    cur = row.figures.get("currency") or ""
+    out: list[Any] = []
+    text = _style("h_t", fontSize=7.8, leading=10.4, textColor=INK)
+    chance = history.get("chance")
+    if chance:
+        pct = _d(chance.get("probability")) * 100
+        out.append(Paragraph(
+            f"<b>Chance of winning: {pct:.0f}%.</b> This customer: "
+            f"{chance.get('customer_won') or 0} won of {chance.get('customer_decided') or 0} "
+            f"decided; all customers: {float(chance.get('organisation_baseline') or 0) * 100:.0f}% "
+            f"of {chance.get('organisation_decided') or 0}. {_esc(chance.get('note') or '')}",
+            text))
+        out.append(Spacer(1, 4))
+    margins = history.get("margins") or {}
+    if margins:
+        if margins.get("enough"):
+            rows: list[list[Any]] = [[_head("Margin"), _head("Won", "right"),
+                                      _head("Decided", "right"), _head("Win rate", "right")]]
+            for band in margins.get("bands") or []:
+                if not band["decided"]:
+                    continue
+                rate = band["won"] / band["decided"] * 100
+                mark = " ◀ this quote" if band["band"] == margins.get("this_band") else ""
+                rows.append([_cell(f"{band['band']}{mark}", size=7.4),
+                             _cell(str(band["won"]), align="right", size=7.4),
+                             _cell(str(band["decided"]), align="right", size=7.4),
+                             _cell(f"{rate:.0f}%", align="right", size=7.4, bold=True)])
+            out += [Paragraph("<b>How our past quotes did at each margin</b>", text),
+                    _table(rows, [WIDTH - 3 * 80, 80, 80, 80]), Spacer(1, 4)]
+        else:
+            out += [_note(
+                f"Win rate by margin: not drawn — only {margins.get('decided', 0)} of our quotes "
+                f"have a decided outcome in Zoho so far (it needs 10)."), Spacer(1, 4)]
+    customer = history.get("customer")
+    if customer:
+        rows = [[_head(_esc(customer.get("name") or "This customer")), _head("Quotes", "right"),
+                 _head("Won", "right"), _head("Lost", "right"), _head("Open", "right"),
+                 _head(f"Won value ({cur})", "right")]]
+        for label, key in (("All time, in Zoho", "all"), ("Last 12 months", "last_12_months")):
+            c = customer.get(key) or {}
+            rows.append([_cell(label, size=7.4)] + [
+                _cell(str(c.get(k, 0)), align="right", size=7.4)
+                for k in ("quotes", "won", "lost", "open")
+            ] + [_cell(_m(c.get("won_value")), align="right", size=7.4)])
+        ours = customer.get("ours") or {}
+        out += [_table(rows, [WIDTH - 4 * 52 - 96, 52, 52, 52, 52, 96]),
+                _note(f"In our system: {ours.get('quotes', 0)} other quote(s) for this customer; "
+                      f"{ours.get('came_back_for_discount', 0)} came back for a discount."),
+                Spacer(1, 4)]
+    items = history.get("items") or []
+    if items:
+        rows = [[_head("Line / quoted before"), _head("Date"), _head("Customer"),
+                 _head("Cost", "right"), _head("Sold at", "right"), _head("Margin", "right"),
+                 _head("Outcome")]]
+        for item in items:
+            rows.append([_cell(f"<b>{item['line']} {_esc(item.get('part') or '')}</b>", size=7.2),
+                         "", "", "", "", "", ""])
+            for past in item["past"]:
+                rows.append([
+                    _cell(_esc(past.get("reference") or "—"), size=7.2),
+                    _cell(_esc(past.get("date") or ""), size=7.2),
+                    _cell(_esc((past.get("customer") or "")[:26]), size=7.2),
+                    _cell(_m(past.get("cost")), align="right", size=7.2),
+                    _cell(_m(past.get("sell")), align="right", size=7.2),
+                    _cell(_p(past.get("margin_percent")), align="right", size=7.2),
+                    _cell(_OUTCOME.get(past.get("outcome") or "", "—"), size=7.2),
+                ])
+        out += [Paragraph("<b>The same items, quoted before</b>", text),
+                _table(rows, [96, 58, WIDTH - 96 - 58 - 3 * 62 - 50, 62, 62, 62, 50]),
+                Spacer(1, 4)]
+    else:
+        out += [_note("None of these part numbers was quoted before."), Spacer(1, 4)]
+    suppliers = history.get("suppliers") or []
+    if suppliers:
+        rows = [[_head("Supplier"), _head("On earlier quotes", "right"),
+                 _head("Chosen", "right"), _head("Won", "right"), _head("Lost", "right"),
+                 _head("Earlier prices for these parts")]]
+        for sup in suppliers:
+            prices = ", ".join(
+                f"{_esc(pr['part'])} {_m(pr['price'])} ({_esc(pr.get('date') or '')})"
+                for pr in (sup.get("earlier_prices") or [])[-4:]
+            ) or "none"
+            rows.append([_cell(_esc(sup["name"]), size=7.2),
+                         _cell(str(sup["quoted"]), align="right", size=7.2),
+                         _cell(str(sup["chosen"]), align="right", size=7.2),
+                         _cell(str(sup["won"]), align="right", size=7.2),
+                         _cell(str(sup["lost"]), align="right", size=7.2),
+                         _cell(prices, size=7.0)])
+        out += [Paragraph("<b>The supplier's track record</b>", text),
+                _table(rows, [110, 62, 46, 38, 38, WIDTH - 110 - 62 - 46 - 76])]
+    if history.get("zoho") and history["zoho"] != "ok":
+        out.append(_note(history["zoho"]))
+    return out
+
+
+def _d(value: Any) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal(0)
+
+
 def _findings_table(findings: list[dict[str, Any]]) -> Table:
     rows: list[list[Any]] = [[_head(""), _head("Line"), _head("What was found")]]
     order = {"error": 0, "gap": 1, "warn": 2, "info": 3}
@@ -603,12 +803,18 @@ def render(row: QuoteVerification) -> bytes:
         story += [box, Spacer(1, 6)]
     if (why := _explained(row)) is not None:
         story += [why, Spacer(1, 6)]
+    section = 1
+    glance = _glance(row)
+    if glance:
+        story += [SectionTitle(f"{section}. At a glance", WIDTH), Spacer(1, 2), *glance,
+                  Spacer(1, 5)]
+        section += 1
     story += [
-        SectionTitle("1. What was checked", WIDTH),
+        SectionTitle(f"{section}. What was checked", WIDTH),
         _checks_table(row),
         Spacer(1, 7),
     ]
-    section = 2
+    section += 1
     if figures.get("build_up"):
         story += [
             KeepTogether([SectionTitle(f"{section}. Cost build-up by line (a unit)", WIDTH),
@@ -655,6 +861,10 @@ def render(row: QuoteVerification) -> bytes:
     if row.ai_note:
         ai_story.append(_note(row.ai_note))
     story += [KeepTogether(ai_story[:3]), *ai_story[3:], Spacer(1, 8)]
+    history = _history(row)
+    if history:
+        story += [SectionTitle(f"{section + 1}. History", WIDTH), Spacer(1, 2), *history,
+                  Spacer(1, 8)]
     story.append(_note(
         "Our code recalculates every figure. Each cost is explained as the supplier's price as "
         "printed, before tax, plus the charge added to the lines and any supplier items a line "

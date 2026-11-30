@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -38,7 +39,7 @@ from app.core.config import Settings
 from app.models.comparison import SupplierQuote, SupplierQuoteItem
 from app.models.quoting import DocumentKind, QuoteRequest, QuoteVerification
 from app.models.user import User
-from app.quoting import bidpack
+from app.quoting import bidpack, insights
 from app.quoting import report as report_mod
 from app.quoting.report import CostingReport
 from app.quoting.service import (
@@ -458,6 +459,7 @@ def resolve(
             "terms": {
                 key: str((doc or {}).get(key) or getattr(quote, attr, None) or "")[:200]
                 for key, attr in (
+                    ("date", "quote_date"),
                     ("validity", "validity"),
                     ("delivery", "delivery_time"),
                     ("payment", "payment_terms"),
@@ -631,8 +633,10 @@ def build_up(  # noqa: C901 - one pass over the lines, in the order it is explai
                                     for s in unnamed
                                 )
                                 + ". Margin shown "
-                                f"{_pct(shown.margin_percent if shown else None)}; on "
-                                f"{mine[0].row.part_number or 'its own item'} alone it would be "
+                                f"{_pct(shown.margin_percent if shown else None)}; if the "
+                                f"customer only gets "
+                                f"{mine[0].row.part_number or 'the item named'} at "
+                                f"{_n(item.rate)}, the line makes "
                                 f"{_pct(alone.quantize(_CENT) if alone is not None else None)}. "
                                 f"Name every item in the description, or take the others out "
                                 f"of the cost.", n,
@@ -1217,8 +1221,8 @@ cost sheet and our cost build-up.
      prices that include tax, copy them and set unit_prices_include_tax to true;
    - every charge printed on it (delivery, freight, packing, handling, installation, bank
      or card fees), with its amount;
-   - its subtotal, tax and total as printed, and its validity, delivery time, payment
-     terms and incoterms as written.
+   - its subtotal, tax and total as printed, its date, and its validity, delivery time,
+     payment terms and incoterms as written.
 
 2. Check the whole quote and list insights. Our code has worked out each line's cost
    build-up (the supplier's price, a charge added on top, supplier items bundled into one
@@ -1245,7 +1249,7 @@ Use exactly these keys:
    "rows": [{"part_number": "", "description": "", "quantity": 0, "unit_price": 0,
              "amount": 0}],
    "charges": [{"label": "", "amount": 0}],
-   "subtotal": 0, "tax": 0, "total": 0,
+   "subtotal": 0, "tax": 0, "total": 0, "date": "",
    "validity": "", "delivery": "", "payment": "", "incoterms": ""}],
  "insights": [{"severity": "warn or info", "line": 0, "title": "under 8 words",
                "detail": "one or two sentences"}]
@@ -1486,6 +1490,7 @@ async def run(
     model: llm.TextModel | None,
     settings: Settings,
     drive: Any = None,
+    history: Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any]]] | None = None,
 ) -> tuple[QuoteVerification, list[llm.ModelCall]]:
     """Check the quote as it stands. The row is returned unsaved; the caller
     adds it, with the model calls it made, to the session.
@@ -1507,6 +1512,18 @@ async def run(
         checks, findings, figures = analyse(request, report, reading)
         findings = findings + insights_of(reading, figures)
     _mark_lines(figures, findings)
+    # The approver's views: 1–6 from the quote and this check; 7–10 from our
+    # quote history and Zoho's outcomes, which ``history`` reads. Neither can
+    # fail the check: each says what it couldn't read instead.
+    try:
+        figures["insights"] = insights.build(request, report, figures, bidpack.build(request))
+    except Exception:  # noqa: BLE001 - the views are extra
+        logger.exception("approver views for quote %s could not be built", request.id)
+    if history is not None:
+        try:
+            figures["history"] = await history(figures["lines"])
+        except Exception:  # noqa: BLE001 - the views are extra
+            logger.exception("history views for quote %s could not be built", request.id)
     cost = sum((c.cost_usd for c in calls), Decimal(0))
     row = QuoteVerification(
         request_id=request.id,

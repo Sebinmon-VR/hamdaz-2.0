@@ -68,19 +68,31 @@ class WinRates:
         self._baseline = FALLBACK_BASELINE
         self._by_customer: dict[str, tuple[int, int]] = {}
         self._decided = 0
+        #: Every estimate, in brief — number, customer, status, total, date —
+        #: for the verification's history views. Kept from the same sweep.
+        self._rows: list[dict[str, Any]] = []
 
     async def _load(self, zoho: ZohoBooks, *, refresh: bool = False) -> None:
         import time
 
-        if not refresh and self._by_customer and time.monotonic() - self._at < self._ttl:
+        if not refresh and self._rows and time.monotonic() - self._at < self._ttl:
             return
 
         rows = await zoho.estimates()
         by_customer: dict[str, tuple[int, int]] = {}
         won = decided = 0
+        kept: list[dict[str, Any]] = []
 
         for row in rows:
             status = (row.get("status") or "").strip().casefold()
+            kept.append({
+                "number": (row.get("estimate_number") or "").strip(),
+                "customer": (row.get("customer_name") or "").strip(),
+                "status": status,
+                "total": row.get("total"),
+                "currency": row.get("currency_code"),
+                "date": row.get("date"),
+            })
             if status in WON:
                 outcome = 1
             elif status in LOST:
@@ -97,6 +109,7 @@ class WinRates:
 
         self._baseline = won / decided if decided else FALLBACK_BASELINE
         self._by_customer = by_customer
+        self._rows = kept
         self._decided = decided
         self._at = time.monotonic()
         logger.info(
@@ -105,6 +118,12 @@ class WinRates:
             self._baseline * 100,
             len(by_customer),
         )
+
+    async def history(self, zoho: ZohoBooks) -> list[dict[str, Any]]:
+        """Every estimate in brief, from the same cached sweep. Raises
+        ``ZohoError`` when the history can't be read."""
+        await self._load(zoho)
+        return self._rows
 
     async def estimate(
         self, zoho: ZohoBooks, *, customer_name: str | None, refresh: bool = False

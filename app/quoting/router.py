@@ -89,6 +89,7 @@ from app.proposals.sharepoint import SharePointError, SharePointProposals
 from app.quoting import (
     bidpack,
     costing,
+    details_reader,
     filing,
     report_pdf,
     service,
@@ -97,6 +98,7 @@ from app.quoting import (
     verification_pdf,
 )
 from app.quoting import calculation as calc
+from app.quoting import history as history_mod
 from app.quoting import report as report_mod
 from app.quoting import workbook as workbook_mod
 from app.quoting.fx import FxUnavailableError, zoho_rate
@@ -1095,12 +1097,21 @@ async def _run_check(
     zoho: ZohoBooks,
     model: Any,
     drive: QuoteDrive | None = None,
+    rates: WinRates | None = None,
 ) -> QuoteVerification:
     """Check the quote now and keep the check. The model calls are filed
     against the quote whether or not the check could be kept: they were paid."""
     report = await _report(request, zoho)
     row, calls = await verification.run(
-        request, report, user=user, model=model, settings=get_settings(), drive=drive
+        request,
+        report,
+        user=user,
+        model=model,
+        settings=get_settings(),
+        drive=drive,
+        history=lambda lines: history_mod.gather(
+            session, request, lines=lines, zoho=zoho, win_rates=rates
+        ),
     )
     _keep_ai_calls(session, request, user, "verification", calls)
     try:
@@ -1120,12 +1131,15 @@ async def _current_check(
     zoho: ZohoBooks,
     model: Any,
     drive: QuoteDrive | None = None,
+    rates: WinRates | None = None,
 ) -> QuoteVerification:
     """The latest check, when the figures are still the ones it read; else a new one."""
     latest = await _latest_check(session, request.id)
     if latest is not None and verification.is_current(latest, request):
         return latest
-    return await _run_check(session, request, user=user, zoho=zoho, model=model, drive=drive)
+    return await _run_check(
+        session, request, user=user, zoho=zoho, model=model, drive=drive, rates=rates
+    )
 
 
 async def _may_check(session: AsyncSession, request: QuoteRequest, user: User, roles) -> bool:
@@ -1215,6 +1229,7 @@ async def run_verification(
     zoho: Zoho,
     model: Model,
     drive: Drive,
+    rates: Rates,
     fresh: Annotated[bool, Query(description="Run again even when nothing changed")] = False,
 ) -> VerificationStateOut:
     """Our code recalculates the cost sheet and Claude Haiku reads the
@@ -1228,10 +1243,12 @@ async def run_verification(
         )
     try:
         row = (
-            await _run_check(session, request, user=user, zoho=zoho, model=model, drive=drive)
+            await _run_check(
+                session, request, user=user, zoho=zoho, model=model, drive=drive, rates=rates
+            )
             if fresh
             else await _current_check(
-                session, request, user=user, zoho=zoho, model=model, drive=drive
+                session, request, user=user, zoho=zoho, model=model, drive=drive, rates=rates
             )
         )
     except _CheckNotSetUpError as exc:
@@ -1448,6 +1465,9 @@ def _supplier_rows(request: QuoteRequest, *, may_edit: bool) -> list[SupplierDet
                 ),
                 missing=supplier_details.missing(details),
                 may_edit=may_edit,
+                read_by=document.get("_read_by"),
+                read_at=document.get("_read_at"),
+                read_dropped=document.get("_dropped") or [],
             )
         )
     # The offer it is priced from first: that is the one being approved.
@@ -1477,6 +1497,56 @@ async def supplier_details_of(
     request = await _load(session, request_id)
     may_edit = service.may_add_documents(request, user=user, roles=roles)
     return _details_form(request, may_edit=may_edit)
+
+
+@router.post(
+    "/{request_id}/supplier-quotes/{supplier_quote_id}/details/read",
+    response_model=SupplierDetailsFormOut,
+    summary="Read who a supplier is off their quotation, with a strong model",
+)
+async def read_supplier_details(
+    request_id: uuid.UUID,
+    supplier_quote_id: uuid.UUID,
+    user: CurrentUser,
+    roles: CurrentRoles,
+    session: Session,
+    model: Model,
+    drive: Drive,
+) -> SupplierDetailsFormOut:
+    """Claude Opus reads the supplier's quotation and emails and offers every
+    details field, each checked by our code first (``details_reader``). Kept
+    as the offer's suggestions, which it replaces; the confirmed details are
+    not touched — the person applies what they want and saves."""
+    request = await _load(session, request_id)
+    if not service.may_add_documents(request, user=user, roles=roles):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Only the people working this quote can read the details."
+        )
+    quote = next(
+        (q for q in (request.comparison.quotes if request.comparison else [])
+         if q.id == supplier_quote_id),
+        None,
+    )
+    if quote is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That supplier quote isn't on this quote.")
+    with llm.capture() as calls:
+        try:
+            reading = await details_reader.read(
+                request, quote, model=model, settings=get_settings(), drive=drive
+            )
+        except ValueError as exc:
+            _keep_ai_calls(session, request, user, "supplier_details", calls)
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    _keep_ai_calls(session, request, user, "supplier_details", calls)
+    quote.detail_suggestions = reading
+    await session.flush()
+    logger.info(
+        "supplier details for %s on quote %s read by %s for %s",
+        quote.supplier_name, request.id, reading.get("_read_by"), user.email,
+    )
+    return _details_form(
+        request, may_edit=service.may_add_documents(request, user=user, roles=roles)
+    )
 
 
 @router.put(
@@ -2844,6 +2914,7 @@ async def submit(
     drive: Drive,
     mail: Mailbox,
     model: Model,
+    rates: Rates,
     payload: SubmitIn | None = None,
 ) -> QuoteRequestOut:
     """Hand it to the approvers, and tell them so.
@@ -2870,7 +2941,7 @@ async def submit(
     checked = None
     try:
         checked = await _current_check(
-            session, request, user=user, zoho=zoho, model=model, drive=drive
+            session, request, user=user, zoho=zoho, model=model, drive=drive, rates=rates
         )
     except HTTPException:
         raise
