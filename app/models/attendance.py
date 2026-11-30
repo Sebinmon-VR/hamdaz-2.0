@@ -264,6 +264,42 @@ class AttendanceMark(Base, UUIDPrimaryKey):
         return f"<AttendanceMark {self.kind} {self.user_id} {self.work_date}>"
 
 
+class AttendancePass(Base, UUIDPrimaryKey):
+    """A phone remembered for attendance, so the check-in link opens straight
+    to Check in instead of a Microsoft sign-in every morning.
+
+    It lets that phone do one thing: see the person's own day and check in or
+    out. The rest of the ERP still needs the normal sign-in. The phone keeps a
+    random secret in a cookie; only its SHA-256 is kept here. It lapses after
+    ``ATTENDANCE_REMEMBER_DAYS`` without use, when the person's sign-in is
+    switched off, or when a manager (or the person) forgets it.
+    """
+
+    __tablename__ = "attendance_passes"
+    __table_args__ = (Index("ix_attendance_passes_user", "user_id"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    #: The browser's ``hamdaz_device`` id, as on its marks.
+    device: Mapped[str | None] = mapped_column(String(64))
+    user_agent: Mapped[str | None] = mapped_column(String(400))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    last_used_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    forgotten_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    forgotten_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+    def __repr__(self) -> str:
+        return f"<AttendancePass {self.user_id}>"
+
+
 class AttendanceExcuse(Base, UUIDPrimaryKey):
     """A manager excused one person's day at one workplace: official visit
     elsewhere, sick with no leave filed, and so on. The day reads "Excused",

@@ -4,7 +4,10 @@
   ``/report``: a team's manager or a super user (``service.scope_for``).
 * ``/attendance/my`` and ``/my/marks``: the signed-in person's own day, used
   by the check-in page (``app.attendance.page``), which is served from this
-  API's own address so the sign-in cookie works on iPhones too.
+  API's own address so the sign-in cookie works on iPhones too. A remembered
+  phone (``passes``) answers these as well as the sign-in.
+* ``/attendance/phones``: the team's remembered phones, for its manager to
+  forget one (a lost phone, a shared one).
 """
 
 from __future__ import annotations
@@ -20,17 +23,20 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.attendance import rules, service
+from app.attendance import passes, rules, service
+from app.attendance.passes import AttendanceUser
 from app.attendance.service import AttendanceError, DayRow, Scope
 from app.auth.deps import CurrentUser
+from app.core.config import Settings, get_settings
 from app.core.db import get_session
 from app.models.attendance import (
     AttendanceExcuse,
     AttendanceMark,
+    AttendancePass,
     AttendanceSchedule,
     AttendanceSite,
 )
-from app.models.team import Team
+from app.models.team import Team, TeamMembership
 from app.models.user import User
 from app.roles.deps import CurrentRoles
 from app.teams import service as teams_service
@@ -828,7 +834,7 @@ class MyOut(BaseModel):
 
 
 @router.get("/my", response_model=MyOut, summary="My day, and my last two weeks")
-async def my(user: CurrentUser, session: Session) -> MyOut:
+async def my(user: AttendanceUser, session: Session) -> MyOut:
     now = service.utcnow()
     today = await service.my_today(session, user, now)
     end = rules.local_today("AE", now) - timedelta(days=1)
@@ -856,7 +862,7 @@ class MarkResult(BaseModel):
 
 @router.post("/my/marks", response_model=MarkResult, status_code=status.HTTP_201_CREATED,
              summary="Check in or out, with where the phone is")
-async def mark(payload: MarkIn, request: Request, user: CurrentUser,
+async def mark(payload: MarkIn, request: Request, user: AttendanceUser,
                session: Session) -> MarkResult:
     now = service.utcnow()
     client = service.Client(
@@ -892,3 +898,67 @@ async def mark(payload: MarkIn, request: Request, user: CurrentUser,
     if not made.inside:
         tail += " You're outside the workplace, so your manager will see it flagged."
     return MarkResult(message=lead + tail, row=_row_out(row) if row else None)
+
+
+@router.post("/my/forget-phone", status_code=status.HTTP_204_NO_CONTENT,
+             summary="Sign this phone out of attendance")
+async def forget_my_phone(request: Request, session: Session,
+                          settings: Annotated[Settings, Depends(get_settings)]) -> Response:
+    """The person's own: the next link asks them to sign in again. Nothing to
+    do (no pass, or one already gone) is not an error."""
+    now = service.utcnow()
+    found = await passes.check(session, request.cookies.get(passes.PASS_COOKIE), now=now,
+                               days=settings.attendance_remember_days)
+    if found is not None:
+        user, row = found
+        await passes.forget(session, row, by=user.id, now=now)
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    passes.clear_cookie(response, settings)
+    return response
+
+
+# ── remembered phones, for a manager ───────────────────────────────────
+
+
+class PhoneOut(BaseModel):
+    id: uuid.UUID
+    person: PersonRef
+    label: str
+    created_at: datetime
+    last_used_at: datetime
+    #: When it lapses unless it is used again.
+    expires_at: datetime
+
+
+@router.get("/phones", response_model=list[PhoneOut],
+            summary="The team's phones remembered for attendance")
+async def list_phones(team_id: Annotated[uuid.UUID, Query()], scope: ManagerScope,
+                      session: Session, settings: Annotated[Settings, Depends(get_settings)]
+                      ) -> list[PhoneOut]:
+    team = await _team(session, scope, team_id)
+    now = service.utcnow()
+    days = settings.attendance_remember_days
+    rows = (await session.execute(
+        select(AttendancePass, User)
+        .join(User, User.id == AttendancePass.user_id)
+        .where(AttendancePass.user_id.in_(
+            select(TeamMembership.user_id).where(TeamMembership.team_id == team.id)),
+               *passes.live(now, days))
+        .order_by(AttendancePass.last_used_at.desc())
+    )).all()
+    return [PhoneOut(id=p.id, person=_person(u), label=passes.phone_label(p.user_agent),
+                     created_at=p.created_at, last_used_at=p.last_used_at,
+                     expires_at=p.last_used_at + timedelta(days=days)) for p, u in rows]
+
+
+@router.delete("/phones/{phone_id}", status_code=status.HTTP_204_NO_CONTENT,
+               summary="Forget a remembered phone: its next link asks to sign in")
+async def forget_phone(phone_id: uuid.UUID, team_id: Annotated[uuid.UUID, Query()],
+                       user: CurrentUser, scope: ManagerScope, session: Session) -> Response:
+    team = await _team(session, scope, team_id)
+    row = await session.get(AttendancePass, phone_id)
+    if row is None or not await service.is_member(session, team.id, row.user_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such phone in this team.")
+    if row.forgotten_at is None:
+        await passes.forget(session, row, by=user.id, now=service.utcnow())
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

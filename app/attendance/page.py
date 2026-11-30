@@ -10,6 +10,8 @@ sign-in sticks.
 
 Sign-in is the ERP's usual Microsoft sign-in; it comes back here afterwards
 (``auth.router`` returns to an ``/attendance/`` path on the API when asked).
+That sign-in also remembers the phone (``passes``), so the following days'
+links open straight to Check in.
 
 The page asks the phone for its location only when Check in or Check out is
 tapped, takes the best reading it gets within a few seconds, and sends it.
@@ -26,7 +28,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.attendance import passes
 from app.attendance.router import DEVICE_COOKIE
+from app.attendance.service import utcnow
 from app.auth.deps import current_user
 from app.core.config import Settings, get_settings
 from app.core.db import get_session
@@ -45,20 +49,35 @@ async def check_in_page(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> Response:
     here = f"{settings.api_prefix}{PAGE_PATH}"
+    now = utcnow()
+    device = request.cookies.get(DEVICE_COOKIE) or secrets.token_urlsafe(18)
+    held = request.cookies.get(passes.PASS_COOKIE)
+    found = await passes.check(session, held, now=now, days=settings.attendance_remember_days)
     try:
         user = await current_user(request, session, settings)
     except HTTPException:
-        return RedirectResponse(f"{settings.api_prefix}/auth/login?next={quote(here)}",
-                                status_code=303)
+        # No ERP sign-in (it lasts a working day): a remembered phone will do.
+        if found is None:
+            return RedirectResponse(f"{settings.api_prefix}/auth/login?next={quote(here)}",
+                                    status_code=303)
+        user = found[0]
+    # Signed in here, so remember this phone: tomorrow's link opens straight
+    # to Check in. A pass for somebody else (a shared phone) is replaced.
+    token = held if found is not None and found[0].id == user.id else await passes.issue(
+        session, user=user, device=device, user_agent=request.headers.get("user-agent"), now=now)
+
     first = (user.display_name or "").split(" ")[0] or "there"
     body = (PAGE.replace("{{API}}", settings.api_prefix)
-            .replace("{{NAME}}", html.escape(first)))
+            .replace("{{NAME}}", html.escape(first))
+            .replace("{{DAYS}}", str(settings.attendance_remember_days)))
     response = HTMLResponse(body, headers={"Cache-Control": "no-store",
                                            "Referrer-Policy": "no-referrer"})
     if not request.cookies.get(DEVICE_COOKIE):
-        response.set_cookie(DEVICE_COOKIE, secrets.token_urlsafe(18),
+        response.set_cookie(DEVICE_COOKIE, device,
                             max_age=DEVICE_DAYS * 86400, httponly=True,
                             secure=settings.cookie_secure, samesite="lax", path="/")
+    # Set on every visit, so its 30 days (or whatever is set) run from today.
+    passes.set_cookie(response, token, settings)  # type: ignore[arg-type]
     return response
 
 
@@ -128,7 +147,9 @@ td.n{white-space:nowrap}
 <div id="plans"><div class="empty">Loading…</div></div>
 <div id="recent"></div>
 <div class="foot">Your location is read once, when you tap Check in or Check out, and kept
-with that mark for your manager. The time is the server's, not your phone's.</div>
+with that mark for your manager. The time is the server's, not your phone's.<br>
+This phone stays signed in for attendance for {{DAYS}} days after each use.
+<a href="" id="forget">Sign this phone out</a></div>
 </main>
 <script>
 (function () {
@@ -318,6 +339,17 @@ with that mark for your manager. The time is the server's, not your phone's.</di
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest && ev.target.closest("button.go");
     if (b && !busy) mark(b.getAttribute("data-id"), b.getAttribute("data-kind"));
+  });
+  document.getElementById("forget").addEventListener("click", function (ev) {
+    ev.preventDefault();
+    var ask = "Sign this phone out of attendance? The next link will ask you to sign in.";
+    if (!confirm(ask)) return;
+    fetch(API + "/attendance/my/forget-phone", {method: "POST", credentials: "same-origin"})
+      .then(function () {
+        document.getElementById("plans").innerHTML =
+          '<div class="empty">This phone is signed out of attendance.</div>';
+        document.getElementById("recent").innerHTML = "";
+      });
   });
   document.addEventListener("input", function (ev) {
     var id = ev.target.getAttribute && ev.target.getAttribute("data-note");

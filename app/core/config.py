@@ -616,6 +616,11 @@ class Settings(BaseSettings):
     session_secret: str = "change-me"
     session_ttl_minutes: int = 60 * 8
     session_cookie_name: str = "hamdaz_session"
+    #: How long a phone stays remembered for attendance without being used:
+    #: each check-in page visit renews it (app/attendance/passes.py). Only the
+    #: check-in page and the person's own day; the rest of the ERP still needs
+    #: the session above.
+    attendance_remember_days: int = 30
     #: The transient cookie holding OAuth state + PKCE verifier between the
     #: redirect to Microsoft and the callback. Minutes, not hours, by design.
     login_state_cookie_name: str = "hamdaz_login"
