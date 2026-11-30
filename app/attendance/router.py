@@ -20,7 +20,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance import passes, rules, service
@@ -108,12 +108,15 @@ def map_url(lat: float, lon: float) -> str:
 
 class SiteOut(BaseModel):
     id: uuid.UUID
-    team_id: uuid.UUID
-    team_name: str
+    #: None for a company office: every team can use it.
+    team_id: uuid.UUID | None
+    team_name: str | None
+    is_global: bool
     name: str
     address: str | None
-    latitude: float
-    longitude: float
+    #: None until somebody sets the pin; a workplace without one stays off.
+    latitude: float | None
+    longitude: float | None
     radius_m: int
     office: Literal["AE", "IN"]
     office_label: str
@@ -121,7 +124,7 @@ class SiteOut(BaseModel):
     office_ips: str | None
     is_active: bool
     staff_count: int
-    map_url: str
+    map_url: str | None
 
 
 def _clean_ips(value: str | None) -> str | None:
@@ -133,11 +136,14 @@ def _clean_ips(value: str | None) -> str | None:
     return ", ".join(sorted(rules.parse_ips(value)))
 
 
+NO_PIN = "Set the workplace's location before switching it on: check-ins are judged by it."
+
+
 class SiteIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     address: str | None = Field(default=None, max_length=2000)
-    latitude: float = Field(ge=-90, le=90)
-    longitude: float = Field(ge=-180, le=180)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
     radius_m: int = Field(default=200, ge=20, le=5000)
     office: Literal["AE", "IN"] = "AE"
     outside_rule: Literal["flag", "refuse"] = "flag"
@@ -149,9 +155,18 @@ class SiteIn(BaseModel):
     def _ips(cls, value: str | None) -> str | None:
         return _clean_ips(value)
 
+    @model_validator(mode="after")
+    def _pin(self) -> SiteIn:
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("give both latitude and longitude, or neither")
+        if self.is_active and self.latitude is None:
+            raise ValueError(NO_PIN)
+        return self
+
 
 class SiteCreate(SiteIn):
-    team_id: uuid.UUID
+    #: None: a company office, for every team (administrators only).
+    team_id: uuid.UUID | None = None
 
 
 class SitePatch(BaseModel):
@@ -164,6 +179,10 @@ class SitePatch(BaseModel):
     outside_rule: Literal["flag", "refuse"] | None = None
     office_ips: str | None = Field(default=None, max_length=400)
     is_active: bool | None = None
+    #: Administrators only. True: a company office for every team. False: back
+    #: to one team's (``team_id``), refused while other teams have staff there.
+    is_global: bool | None = None
+    team_id: uuid.UUID | None = None
 
     @field_validator("office_ips")
     @classmethod
@@ -172,14 +191,16 @@ class SitePatch(BaseModel):
 
 
 def _site_out(site: AttendanceSite, staff: int) -> SiteOut:
+    placed = site.latitude is not None and site.longitude is not None
     return SiteOut(
-        id=site.id, team_id=site.team_id, team_name=site.team.name, name=site.name,
+        id=site.id, team_id=site.team_id, team_name=site.team.name if site.team else None,
+        is_global=site.team_id is None, name=site.name,
         address=site.address, latitude=site.latitude, longitude=site.longitude,
         radius_m=site.radius_m, office=site.office,  # type: ignore[arg-type]
         office_label=rules.OFFICE_NAMES.get(site.office, site.office),
         outside_rule=site.outside_rule,  # type: ignore[arg-type]
         office_ips=site.office_ips, is_active=site.is_active, staff_count=staff,
-        map_url=map_url(site.latitude, site.longitude),
+        map_url=map_url(site.latitude, site.longitude) if placed else None,  # type: ignore[arg-type]
     )
 
 
@@ -406,43 +427,63 @@ async def my_teams(scope: ManagerScope, session: Session) -> TeamsOut:
 # ── workplaces ─────────────────────────────────────────────────────────
 
 
-async def _staff_counts(session: AsyncSession, site_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+COMPANY_ONLY = "Company offices are set by an administrator."
+
+
+async def _staff_counts(session: AsyncSession, site_ids: list[uuid.UUID],
+                        team_ids: list[uuid.UUID] | None = None) -> dict[uuid.UUID, int]:
+    """People on the schedule at each workplace; at a company office, only
+    the teams asked about (a manager sees their own people there)."""
     if not site_ids:
         return {}
-    rows = await session.execute(
+    query = (
         select(AttendanceSchedule.site_id, func.count(func.distinct(AttendanceSchedule.user_id)))
         .where(AttendanceSchedule.site_id.in_(site_ids), AttendanceSchedule.is_active.is_(True))
         .group_by(AttendanceSchedule.site_id)
     )
-    return dict(rows.all())  # type: ignore[arg-type]
+    if team_ids is not None:
+        query = query.where(AttendanceSchedule.team_id.in_(team_ids))
+    return dict((await session.execute(query)).all())  # type: ignore[arg-type]
 
 
-@router.get("/sites", response_model=list[SiteOut], summary="A team's workplaces")
+@router.get("/sites", response_model=list[SiteOut],
+            summary="The company offices, and a team's own workplaces")
 async def list_sites(scope: ManagerScope, session: Session,
                      team_id: Annotated[uuid.UUID | None, Query()] = None) -> list[SiteOut]:
     ids = await _team_ids(session, scope, team_id)
     sites = list((await session.scalars(
-        select(AttendanceSite).where(AttendanceSite.team_id.in_(ids))
-        .order_by(AttendanceSite.is_active.desc(), AttendanceSite.name)
+        select(AttendanceSite)
+        .where(or_(AttendanceSite.team_id.in_(ids), AttendanceSite.team_id.is_(None)))
+        .order_by(AttendanceSite.team_id.is_(None).desc(), AttendanceSite.is_active.desc(),
+                  AttendanceSite.name)
     )).unique().all())
-    counts = await _staff_counts(session, [s.id for s in sites])
+    counts = await _staff_counts(session, [s.id for s in sites], ids)
     return [_site_out(s, counts.get(s.id, 0)) for s in sites]
 
 
 async def _site(session: AsyncSession, scope: Scope, site_id: uuid.UUID) -> AttendanceSite:
+    """A workplace the caller may change: their team's, or (administrators)
+    a company office."""
     site = await session.get(AttendanceSite, site_id)
     if site is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such workplace.")
-    await _team(session, scope, site.team_id)
+    if site.team_id is None:
+        if not scope.every_team:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, COMPANY_ONLY)
+    else:
+        await _team(session, scope, site.team_id)
     return site
 
 
 @router.post("/sites", response_model=SiteOut, status_code=status.HTTP_201_CREATED,
-             summary="Add a workplace")
+             summary="Add a workplace: a team's own, or a company office")
 async def create_site(payload: SiteCreate, user: CurrentUser, scope: ManagerScope,
                       session: Session) -> SiteOut:
-    team = await _team(session, scope, payload.team_id)
-    site = AttendanceSite(**payload.model_dump(exclude={"team_id"}), team_id=team.id,
+    if payload.team_id is None and not scope.every_team:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, COMPANY_ONLY)
+    team = await _team(session, scope, payload.team_id) if payload.team_id else None
+    site = AttendanceSite(**payload.model_dump(exclude={"team_id"}),
+                          team_id=team.id if team else None,
                           created_by_id=user.id, updated_by_id=user.id)
     site.team = team
     session.add(site)
@@ -454,14 +495,40 @@ async def create_site(payload: SiteCreate, user: CurrentUser, scope: ManagerScop
 async def update_site(site_id: uuid.UUID, payload: SitePatch, user: CurrentUser,
                       scope: ManagerScope, session: Session) -> SiteOut:
     site = await _site(session, scope, site_id)
-    for key in payload.model_fields_set:
+    fields = payload.model_fields_set
+    if "is_global" in fields and payload.is_global is not None:
+        if not scope.every_team:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, COMPANY_ONLY)
+        if payload.is_global:
+            site.team_id, site.team = None, None
+        elif site.team_id is None:
+            if payload.team_id is None:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                    "Say which team the workplace is for.")
+            team = await _team(session, scope, payload.team_id)
+            others = await session.scalar(
+                select(func.count()).select_from(AttendanceSchedule)
+                .where(AttendanceSchedule.site_id == site.id,
+                       AttendanceSchedule.team_id != team.id))
+            if others:
+                raise HTTPException(status.HTTP_409_CONFLICT,
+                                    f"Other teams have {others} schedule(s) at {site.name}. "
+                                    "Move them first, or keep it a company office.")
+            site.team_id, site.team = team.id, team
+    for key in fields - {"is_global", "team_id"}:
         value = getattr(payload, key)
         if value is None and key not in ("address", "office_ips"):
             continue
         setattr(site, key, value)
+    if (site.latitude is None) != (site.longitude is None):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "Give both latitude and longitude.")
+    if site.is_active and site.latitude is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, NO_PIN)
     site.updated_by_id = user.id
     await session.flush()
-    counts = await _staff_counts(session, [site.id])
+    ids = None if site.team_id is None else [site.team_id]
+    counts = await _staff_counts(session, [site.id], ids)
     return _site_out(site, counts.get(site.id, 0))
 
 
@@ -539,7 +606,8 @@ async def create_schedule(payload: ScheduleCreate, user: CurrentUser, scope: Man
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             f"Pick someone in {team.name}. Add them to the team first.")
     site = await session.get(AttendanceSite, payload.site_id)
-    if site is None or site.team_id != team.id:
+    # A company office (no team) or one of this team's own.
+    if site is None or site.team_id not in (None, team.id):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             f"Pick one of {team.name}'s workplaces.")
     clash = await _clash(session, user_id=person.id, weekdays=payload.weekdays,
@@ -578,7 +646,7 @@ async def update_schedule(schedule_id: uuid.UUID, payload: SchedulePatch, user: 
             del changes[key]
     if "site_id" in changes:
         site = await session.get(AttendanceSite, changes["site_id"])
-        if site is None or site.team_id != schedule.team_id:
+        if site is None or site.team_id not in (None, schedule.team_id):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                                 "Pick one of this team's workplaces.")
         schedule.site = site

@@ -73,7 +73,14 @@ class MarkSource(StrEnum):
 
 
 class AttendanceSite(Base, UUIDPrimaryKey, Timestamped):
-    """A workplace: a pin and a radius, owned by one team."""
+    """A workplace: a pin and a radius.
+
+    A **company office** has no team: every team can put its people on the
+    schedule there, and only administrators change it. A team's own (a
+    client's site, a warehouse) belongs to that team and its manager. The pin
+    may be left unset while it is being added; a workplace without one stays
+    off, so nobody is expected there and no check-in can be judged.
+    """
 
     __tablename__ = "attendance_sites"
     __table_args__ = (
@@ -82,15 +89,20 @@ class AttendanceSite(Base, UUIDPrimaryKey, Timestamped):
         CheckConstraint("outside_rule IN ('flag', 'refuse')", name="ck_attendance_site_rule"),
         CheckConstraint("latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180",
                         name="ck_attendance_site_point"),
+        CheckConstraint("(latitude IS NULL) = (longitude IS NULL)",
+                        name="ck_attendance_site_pin_pair"),
+        CheckConstraint("NOT is_active OR latitude IS NOT NULL",
+                        name="ck_attendance_site_on_has_pin"),
     )
 
-    team_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
+    #: None: a company office, for every team.
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), index=True
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     address: Mapped[str | None] = mapped_column(Text)
-    latitude: Mapped[float] = mapped_column(Float, nullable=False)
-    longitude: Mapped[float] = mapped_column(Float, nullable=False)
+    latitude: Mapped[float | None] = mapped_column(Float)
+    longitude: Mapped[float | None] = mapped_column(Float)
     radius_m: Mapped[int] = mapped_column(
         Integer, default=200, server_default=text("200"), nullable=False
     )
@@ -114,7 +126,7 @@ class AttendanceSite(Base, UUIDPrimaryKey, Timestamped):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
 
-    team: Mapped[Team] = relationship(lazy="joined")
+    team: Mapped[Team | None] = relationship(lazy="joined")
 
     def __repr__(self) -> str:
         return f"<AttendanceSite {self.name!r}>"

@@ -438,6 +438,8 @@ async def make_mark(session: AsyncSession, *, user: User, data: MarkInput, clien
     site = schedule.site
     if not schedule.is_active or not site.is_active:
         raise AttendanceError("This schedule is switched off. Ask your manager.", 409)
+    if site.latitude is None or site.longitude is None:
+        raise AttendanceError(f"{site.name}'s location isn't set yet. Ask your manager.", 409)
     day = _day_now(schedule, now)
     if day is None:
         raise AttendanceError(f"You're not on the schedule at {site.name} today.", 409)
