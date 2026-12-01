@@ -491,6 +491,22 @@ class Settings(BaseSettings):
     #: read). Set "claude-opus-5-5" for a harder document.
     supplier_details_model: str = "claude-haiku-5-5"
 
+    # ── attendance on WhatsApp ─────────────────────────────────────────
+    #: Azure Communication Services, for check-in links on WhatsApp
+    #: (app/attendance/whatsapp.py). Set in the App Service settings: the
+    #: resource's connection string and the WhatsApp channel's registration id.
+    #: Either blank, and nothing goes on WhatsApp.
+    whatsapp_acs_connection_string: str = ""
+    whatsapp_channel_id: str = ""
+    whatsapp_language: str = "en"
+    #: The approved templates (WhatsApp Manager names), one per message.
+    whatsapp_template_checkin: str = "attendance_checkin"
+    whatsapp_template_reminder: str = "attendance_reminder"
+    whatsapp_template_checkout: str = "attendance_checkout"
+    #: A trial: every WhatsApp check-in message goes to this one number
+    #: instead, saying whose it was. Blank: to each person.
+    whatsapp_test_to: str = ""
+
     # ── enquiry analysis ───────────────────────────────────────────────
     #: The Claude model that reads a tender's documents and looks new items up
     #: on the web, through ANTHROPIC_API_KEY (the user's choice, 2026-10-06,

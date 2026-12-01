@@ -35,8 +35,9 @@ from typing import TYPE_CHECKING, Final
 
 import httpx
 
-from app.attendance import rules, service
+from app.attendance import links, rules, service, whatsapp
 from app.attendance.page import PAGE_PATH
+from app.attendance.people import whatsapp_number
 from app.followups import service as fu
 from app.itsupport import activity, features, talk
 from app.itsupport.graph import GraphError, NotConnectedError
@@ -48,12 +49,23 @@ logger = logging.getLogger("hamdaz.attendance")
 
 LINKS: Final = "attendance_links"
 ALERTS: Final = "attendance_alerts"
+#: The person's links on WhatsApp instead of Teams, for anyone with a number.
+WHATSAPP: Final = "attendance_whatsapp"
 #: A person Teams couldn't be reached for is tried again after this long.
 RETRY_SECONDS: Final = 600.0
 #: The most names one line of a manager's message lists.
 NAMES_SHOWN: Final = 12
 
 _chats: dict[str, str] = {}
+_wa_http: httpx.AsyncClient | None = None
+
+
+def _http() -> httpx.AsyncClient:
+    """One client for the WhatsApp calls, kept between rounds."""
+    global _wa_http
+    if _wa_http is None or _wa_http.is_closed:
+        _wa_http = httpx.AsyncClient(timeout=30.0)
+    return _wa_http
 _failed: dict[str, float] = {}
 _warned: set[str] = set()
 
@@ -92,7 +104,7 @@ def _names(rows: list[service.DayRow], extra=None) -> str:
     shown = []
     for r in rows[:NAMES_SHOWN]:
         tail = f" ({extra(r)})" if extra else ""
-        shown.append(f"{_esc(r.user.display_name)}{tail}")
+        shown.append(f"{_esc(r.who.name)}{tail}")
     more = len(rows) - NAMES_SHOWN
     return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
 
@@ -189,11 +201,16 @@ async def _send(w: ITSupportWorker, *, key: str, email: str, name: str, body: st
 
 
 async def send_links(w: ITSupportWorker) -> None:
-    """The person's own: check-in link, nudge, check-out link."""
-    if not features.on(w._settings, LINKS) or w._factory is None or not w.me_id:
+    """The person's own: check-in link, nudge, check-out link — on WhatsApp
+    for anyone with a number (``attendance_whatsapp``), in Teams for the rest
+    (``attendance_links``). One message per link either way: both share the
+    key it is sent once under."""
+    teams_on = features.on(w._settings, LINKS) and bool(w.me_id)
+    channel = whatsapp.channel_from(w._settings) if features.on(w._settings, WHATSAPP) else None
+    if w._factory is None or not (teams_on or channel):
         return
     url = link(w._settings)
-    if url is None:
+    if url is None or not w._settings.public_base_url:
         if "base" not in _warned:
             _warned.add("base")
             logger.warning("attendance: PUBLIC_BASE_URL is not set, so no check-in link "
@@ -205,10 +222,17 @@ async def send_links(w: ITSupportWorker) -> None:
         if not due:
             return
         ceo = await fu.ceo_emails(session)
+        numbers = await _numbers(session, due) if channel else {}
     words = {"in": "check-in link", "nudge": "not checked in yet", "out": "check-out link"}
     for item in due:
-        if item.email in ceo:
+        if item.email and item.email in ceo:
             continue
+        person = numbers.get(item.user_id or item.person_id)  # type: ignore[arg-type]
+        if channel is not None and person is not None:
+            await _send_whatsapp(w, channel, item, person, words[item.kind])
+            continue
+        if not teams_on or not item.email:
+            continue  # no account and no WhatsApp: nobody to send it to
         first = talk.first_name(w._settings, item.email, item.name)
         await _send(
             w, key=f"attendance-{item.kind}:{item.schedule_id}:{item.work_date.isoformat()}",
@@ -217,6 +241,71 @@ async def send_links(w: ITSupportWorker) -> None:
             detail={"schedule_id": str(item.schedule_id), "site": item.site_name,
                     "day": item.work_date.isoformat(), "what": item.kind},
         )
+
+
+async def _numbers(session, due: list[service.LinkDue]) -> dict:
+    """Everyone due a link who has a WhatsApp number, by their user or person id."""
+    from sqlalchemy import or_, select
+
+    from app.models.attendance import AttendancePerson
+
+    users = {d.user_id for d in due if d.user_id}
+    people = {d.person_id for d in due if d.person_id}
+    rows = (await session.scalars(
+        select(AttendancePerson).where(
+            AttendancePerson.is_active.is_(True), AttendancePerson.whatsapp.is_not(None),
+            or_(AttendancePerson.user_id.in_(users), AttendancePerson.id.in_(people)))
+    )).unique().all()
+    return {(p.user_id or p.id): p for p in rows}
+
+
+async def _send_whatsapp(w: ITSupportWorker, channel: whatsapp.Channel, item: service.LinkDue,
+                         person, what: str) -> bool:
+    """One link on WhatsApp, once, with the person's own link in it."""
+    settings = w._settings
+    key = f"attendance-{item.kind}:{item.schedule_id}:{item.work_date.isoformat()}"
+    if await w._sent.seen(key):
+        return False
+    try:
+        test_to = whatsapp_number(settings.whatsapp_test_to)
+    except ValueError:
+        test_to = None
+    target = test_to or person.whatsapp
+    if time.monotonic() - _failed.get(target, -RETRY_SECONDS) < RETRY_SECONDS:
+        return False
+    first = (item.name or "").split(" ")[0] or "there"
+    if test_to:
+        first = f"{first} (test, for {item.name})"
+    url = links.url_for(person, settings)
+    if item.kind == "in":
+        template = settings.whatsapp_template_checkin
+        values = [first, item.site_name, rules.clock(item.start_at, item.office), url]
+    elif item.kind == "out":
+        template = settings.whatsapp_template_checkout
+        values = [first, item.site_name, rules.clock(item.end_at, item.office), url]
+    else:
+        template = settings.whatsapp_template_reminder
+        values = [first, item.site_name, url]
+    try:
+        message_id = await whatsapp.send_template(_http(), channel, to=target, template=template,
+                                                  values=values)
+    except whatsapp.WhatsAppError as exc:
+        _failed[target] = time.monotonic()
+        logger.warning("attendance: WhatsApp %s for %s could not be sent: %s", item.kind,
+                       item.name, exc)
+        return False
+    _failed.pop(target, None)
+    who = item.email or f"whatsapp:{person.whatsapp}"
+    detail = {"key": key, "schedule_id": str(item.schedule_id), "site": item.site_name,
+              "day": item.work_date.isoformat(), "what": item.kind, "channel": "whatsapp",
+              "message_id": message_id, **({"sent_to": target} if test_to else {})}
+    await w._sent.mark(key, email=who, kind="attendance_whatsapp", detail=detail)
+    await activity.record(w._factory, email=who, kind=activity.SENT,
+                          summary=f"attendance_whatsapp: {what} for {item.site_name}",
+                          detail=detail)
+    logger.info("attendance: WhatsApp %s to %s%s", item.kind, item.name,
+                f" (sent to {target})" if test_to else "")
+    return True
 
 
 async def send_alerts(w: ITSupportWorker) -> None:

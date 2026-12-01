@@ -33,6 +33,7 @@ from app.models.attendance import (
     AttendanceExcuse,
     AttendanceMark,
     AttendancePass,
+    AttendancePerson,
     AttendanceSchedule,
     AttendanceSite,
 )
@@ -93,13 +94,22 @@ class TeamsOut(BaseModel):
 
 
 class PersonRef(BaseModel):
+    #: The user's id, or the attendance-only person's.
     id: uuid.UUID
     name: str
-    email: str
+    #: None for someone without an account.
+    email: str | None = None
+    #: ``user``: an ERP account. ``person``: added on the team page, no account.
+    kind: Literal["user", "person"] = "user"
 
 
 def _person(user: User) -> PersonRef:
     return PersonRef(id=user.id, name=user.display_name, email=user.email)
+
+
+def _who(who: service.Who) -> PersonRef:
+    return PersonRef(id=who.key, name=who.name, email=who.email,
+                     kind="user" if who.user_id else "person")
 
 
 def map_url(lat: float, lon: float) -> str:
@@ -208,6 +218,8 @@ class ScheduleOut(BaseModel):
     id: uuid.UUID
     team_id: uuid.UUID
     person: PersonRef
+    user_id: uuid.UUID | None = None
+    person_id: uuid.UUID | None = None
     #: Never signed in to the ERP: the check-in link will ask them to.
     never_signed_in: bool
     site_id: uuid.UUID
@@ -234,8 +246,11 @@ def _hhmm(value: time) -> str:
 
 def _schedule_out(s: AttendanceSchedule) -> ScheduleOut:
     return ScheduleOut(
-        id=s.id, team_id=s.team_id, person=_person(s.user),
-        never_signed_in=s.user.last_login_at is None, site_id=s.site_id,
+        id=s.id, team_id=s.team_id, person=_who(service.who_of(s)),
+        user_id=s.user_id, person_id=s.person_id,
+        # Someone without an account never signs in: their link is personal.
+        never_signed_in=s.user is not None and s.user.last_login_at is None,
+        site_id=s.site_id,
         site_name=s.site.name, office=s.site.office,  # type: ignore[arg-type]
         weekdays=sorted(s.weekdays), days_label=rules.days_label(s.weekdays),
         starts_at=_hhmm(s.starts_at), ends_at=_hhmm(s.ends_at),
@@ -254,7 +269,9 @@ def _weekdays(value: list[int]) -> list[int]:
 
 
 class ScheduleIn(BaseModel):
-    user_id: uuid.UUID
+    #: Someone with an account, or ``person_id``: someone without one.
+    user_id: uuid.UUID | None = None
+    person_id: uuid.UUID | None = None
     site_id: uuid.UUID
     weekdays: list[int]
     starts_at: time
@@ -273,6 +290,8 @@ class ScheduleIn(BaseModel):
 
     @model_validator(mode="after")
     def _ordered(self) -> ScheduleIn:
+        if (self.user_id is None) == (self.person_id is None):
+            raise ValueError("pick one person: a team member or someone without an account")
         if self.ends_at == self.starts_at:
             raise ValueError("the start and end can't be the same time (an end before the "
                              "start is a night shift that ends the next morning)")
@@ -389,7 +408,7 @@ def _row_out(r: DayRow) -> DayRowOut:
     if r.check_in and r.check_out:
         hours = round((r.check_out.at - r.check_in.at).total_seconds() / 3600, 2)
     return DayRowOut(
-        day=r.day, person=_person(r.user),
+        day=r.day, person=_who(r.who),
         schedule_id=r.schedule.id if r.schedule else None, site_name=r.site_name,
         office=r.office, start_at=r.start_at, end_at=r.end_at,
         times_label=(rules.times_label(r.schedule.starts_at, r.schedule.ends_at) if r.schedule
@@ -437,7 +456,8 @@ async def _staff_counts(session: AsyncSession, site_ids: list[uuid.UUID],
     if not site_ids:
         return {}
     query = (
-        select(AttendanceSchedule.site_id, func.count(func.distinct(AttendanceSchedule.user_id)))
+        select(AttendanceSchedule.site_id, func.count(func.distinct(
+            func.coalesce(AttendanceSchedule.user_id, AttendanceSchedule.person_id))))
         .where(AttendanceSchedule.site_id.in_(site_ids), AttendanceSchedule.is_active.is_(True))
         .group_by(AttendanceSchedule.site_id)
     )
@@ -569,17 +589,18 @@ async def list_schedules(scope: ManagerScope, session: Session,
     found = list((await session.scalars(
         select(AttendanceSchedule).where(AttendanceSchedule.team_id.in_(ids))
     )).unique().all())
-    found.sort(key=lambda s: (not s.is_active, s.user.display_name.casefold(), s.starts_at))
+    found.sort(key=lambda s: (not s.is_active, s.who_name.casefold(), s.starts_at))
     return [_schedule_out(s) for s in found]
 
 
-async def _clash(session: AsyncSession, *, user_id: uuid.UUID, weekdays: list[int],
+async def _clash(session: AsyncSession, *, who: service.Who, weekdays: list[int],
                  starts_at: time, ends_at: time, valid_from: date | None,
                  valid_to: date | None, skip: uuid.UUID | None = None) -> str | None:
     """Another of their schedules at the same time on a shared weekday."""
+    mine_q = (AttendanceSchedule.user_id == who.user_id if who.user_id
+              else AttendanceSchedule.person_id == who.person_id)
     others = (await session.scalars(
-        select(AttendanceSchedule).where(AttendanceSchedule.user_id == user_id,
-                                         AttendanceSchedule.is_active.is_(True))
+        select(AttendanceSchedule).where(mine_q, AttendanceSchedule.is_active.is_(True))
     )).unique().all()
     mine = rules.week_intervals(weekdays, starts_at, ends_at)
     for o in others:
@@ -590,7 +611,7 @@ async def _clash(session: AsyncSession, *, user_id: uuid.UUID, weekdays: list[in
         if (valid_to and o.valid_from and valid_to < o.valid_from) or \
                 (o.valid_to and valid_from and o.valid_to < valid_from):
             continue
-        return (f"{o.user.display_name} is already on the schedule at {o.site.name} "
+        return (f"{o.who_name} is already on the schedule at {o.site.name} "
                 f"({rules.days_label(o.weekdays)}, "
                 f"{rules.times_label(o.starts_at, o.ends_at)}).")
     return None
@@ -601,16 +622,27 @@ async def _clash(session: AsyncSession, *, user_id: uuid.UUID, weekdays: list[in
 async def create_schedule(payload: ScheduleCreate, user: CurrentUser, scope: ManagerScope,
                           session: Session) -> ScheduleOut:
     team = await _team(session, scope, payload.team_id)
-    person = await session.get(User, payload.user_id)
-    if person is None or not await service.is_member(session, team.id, person.id):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            f"Pick someone in {team.name}. Add them to the team first.")
+    member: User | None = None
+    outsider: AttendancePerson | None = None
+    if payload.user_id is not None:
+        member = await session.get(User, payload.user_id)
+        if member is None or not await service.is_member(session, team.id, member.id):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"Pick someone in {team.name}. Add them to the team first.")
+        who = service.Who.of_user(member)
+    else:
+        outsider = await session.get(AttendancePerson, payload.person_id)
+        if outsider is None or outsider.user_id is not None or outsider.team_id != team.id \
+                or not outsider.is_active:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"Pick someone on {team.name}'s list.")
+        who = service.Who.of_person(outsider)
     site = await session.get(AttendanceSite, payload.site_id)
     # A company office (no team) or one of this team's own.
     if site is None or site.team_id not in (None, team.id):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             f"Pick one of {team.name}'s workplaces.")
-    clash = await _clash(session, user_id=person.id, weekdays=payload.weekdays,
+    clash = await _clash(session, who=who, weekdays=payload.weekdays,
                          starts_at=payload.starts_at, ends_at=payload.ends_at,
                          valid_from=payload.valid_from, valid_to=payload.valid_to)
     if clash:
@@ -619,7 +651,7 @@ async def create_schedule(payload: ScheduleCreate, user: CurrentUser, scope: Man
         **payload.model_dump(exclude={"team_id"}), team_id=team.id,
         created_by_id=user.id, updated_by_id=user.id,
     )
-    schedule.user, schedule.site = person, site
+    schedule.user, schedule.person, schedule.site = member, outsider, site
     session.add(schedule)
     await session.flush()
     return _schedule_out(schedule)
@@ -664,7 +696,8 @@ async def update_schedule(schedule_id: uuid.UUID, payload: SchedulePatch, user: 
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "'Until' must be on or after 'from'.")
     if changes.get("is_active", schedule.is_active):
-        clash = await _clash(session, user_id=schedule.user_id, skip=schedule.id, **merged)
+        clash = await _clash(session, who=service.who_of(schedule), skip=schedule.id,
+                             **merged)
         if clash:
             raise HTTPException(status.HTTP_409_CONFLICT, clash)
     for key, value in changes.items():
@@ -831,7 +864,8 @@ async def report_csv(scope: ManagerScope, session: Session, start: Annotated[dat
     for r in rows:
         i, o = r.check_in, r.check_out
         lines.append([
-            r.day.isoformat(), r.person.name, r.person.email, r.site_name, r.times_label,
+            r.day.isoformat(), r.person.name, r.person.email or "", r.site_name,
+            r.times_label,
             r.status_label, r.late_minutes or "", i.at_label if i else "", _metres(i),
             _flags(i), o.at_label if o else "", r.out_label or "", _metres(o), _flags(o),
             r.hours if r.hours is not None else "", r.leave or "", r.holiday or "",
@@ -885,7 +919,7 @@ async def sheet_csv(scope: ManagerScope, session: Session, month: Annotated[str,
                 count["Excused"] += r.status == rules.Status.EXCUSED
                 count["Hours"] += r.hours or 0
             cells.append("/".join(c for c in codes if c))
-        lines.append([person.name, person.email, *cells,
+        lines.append([person.name, person.email or "", *cells,
                       *[int(count[k]) for k in totals[:-1]], round(count["Hours"], 1)])
     lines.append([])
     lines.append(["P present on time, L late, A absent, LV leave, H holiday, E excused"])
@@ -907,7 +941,7 @@ async def my(user: AttendanceUser, session: Session) -> MyOut:
     today = await service.my_today(session, user, now)
     end = rules.local_today("AE", now) - timedelta(days=1)
     recent = await service.rows_between(session, team_ids=[], start=end - timedelta(days=13),
-                                        end=end, now=now, user_id=user.id)
+                                        end=end, now=now, who=service.Who.of_user(user))
     recent = [r for r in recent if r.status not in (rules.Status.UPCOMING,)]
     recent.sort(key=lambda r: (r.day, r.start_at), reverse=True)
     return MyOut(name=user.display_name, today=[_row_out(r) for r in today],
@@ -948,8 +982,14 @@ async def mark(payload: MarkIn, request: Request, user: AttendanceUser,
         )
     except AttendanceError as exc:
         raise _fail(exc) from exc
+    return await mark_reply(session, service.Who.of_user(user), made, now)
+
+
+async def mark_reply(session: AsyncSession, who: service.Who, made: AttendanceMark,
+                     now) -> MarkResult:
+    """What the phone shows after a mark: when, where, and whether it was late."""
     site_name, office = made.site_name, "AE"
-    today = await service.my_today(session, user, now)
+    today = await service.my_today(session, who, now)
     row = next((r for r in today if r.schedule and r.schedule.id == made.schedule_id), None)
     if row is not None:
         office = row.office

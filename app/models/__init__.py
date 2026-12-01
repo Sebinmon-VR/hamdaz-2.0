@@ -7,6 +7,7 @@ from app.models.attendance import (
     AttendanceExcuse,
     AttendanceMark,
     AttendancePass,
+    AttendancePerson,
     AttendanceSchedule,
     AttendanceSite,
 )
@@ -162,6 +163,7 @@ __all__ = [
     "AttendanceExcuse",
     "AttendanceMark",
     "AttendancePass",
+    "AttendancePerson",
     "AttendanceSchedule",
     "AttendanceSite",
     "Base",

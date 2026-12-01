@@ -132,6 +132,68 @@ class AttendanceSite(Base, UUIDPrimaryKey, Timestamped):
         return f"<AttendanceSite {self.name!r}>"
 
 
+class AttendancePerson(Base, UUIDPrimaryKey, Timestamped):
+    """Someone attendance knows beyond their ERP account, or without one.
+
+    Two kinds, one table (decided 2026-12-01):
+
+    * **Without an account** (``user_id`` null): site staff with no Microsoft
+      account, added by a manager on the team page with a name and a WhatsApp
+      number. Their schedules and marks point here, not at ``users``, so they
+      never appear in the rest of the ERP — HR staff, payroll, assignment.
+    * **With an account** (``user_id`` set, one row per user): only to hold
+      their WhatsApp number and personal link, typed in their drawer.
+
+    The personal link needs no sign-in. Its token is worked out from the row
+    and ``link_version`` with the server's secret (``attendance.links``), so
+    nothing secret is stored and "reset the link" is a version bump. The
+    first phone to use it is kept; a mark from another is allowed and flagged.
+    """
+
+    __tablename__ = "attendance_people"
+    __table_args__ = (
+        CheckConstraint("user_id IS NOT NULL OR (name IS NOT NULL AND team_id IS NOT NULL)",
+                        name="ck_attendance_person_who"),
+        UniqueConstraint("user_id", name="uq_attendance_person_user"),
+        Index("ix_attendance_people_team", "team_id"),
+    )
+
+    #: The team that added them: required without an account.
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE")
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE")
+    )
+    name: Mapped[str | None] = mapped_column(String(200))
+    #: E.164, "+971501234567". None: no WhatsApp, so Teams (or nothing).
+    whatsapp: Mapped[str | None] = mapped_column(String(20))
+    link_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1"), nullable=False
+    )
+    #: The first phone (its ``hamdaz_device`` id) to use the personal link.
+    link_device: Mapped[str | None] = mapped_column(String(64))
+    link_device_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+    user: Mapped[User | None] = relationship(foreign_keys=[user_id], lazy="joined")
+
+    @property
+    def display_name(self) -> str:
+        return self.user.display_name if self.user is not None else (self.name or "")
+
+    def __repr__(self) -> str:
+        return f"<AttendancePerson {self.display_name!r}>"
+
+
 class AttendanceSchedule(Base, UUIDPrimaryKey, Timestamped):
     """One person at one workplace on some weekdays, between two times.
 
@@ -151,13 +213,20 @@ class AttendanceSchedule(Base, UUIDPrimaryKey, Timestamped):
         CheckConstraint("valid_to IS NULL OR valid_from IS NULL OR valid_to >= valid_from",
                         name="ck_attendance_schedule_dates"),
         Index("ix_attendance_schedules_team_user", "team_id", "user_id"),
+        # Someone with an account, or someone without: exactly one.
+        CheckConstraint("(user_id IS NULL) <> (person_id IS NULL)",
+                        name="ck_attendance_schedule_who"),
     )
 
     team_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    #: Someone without an account (``AttendancePerson``).
+    person_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("attendance_people.id", ondelete="CASCADE"), index=True
     )
     site_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("attendance_sites.id", ondelete="CASCADE"),
@@ -190,11 +259,24 @@ class AttendanceSchedule(Base, UUIDPrimaryKey, Timestamped):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
 
-    user: Mapped[User] = relationship(foreign_keys=[user_id], lazy="joined")
+    user: Mapped[User | None] = relationship(foreign_keys=[user_id], lazy="joined")
+    person: Mapped[AttendancePerson | None] = relationship(
+        foreign_keys=[person_id], lazy="joined"
+    )
     site: Mapped[AttendanceSite] = relationship(lazy="joined")
 
+    @property
+    def who_id(self) -> uuid.UUID:
+        """The user's id, or the person's: unique across both."""
+        return self.user_id or self.person_id  # type: ignore[return-value]
+
+    @property
+    def who_name(self) -> str:
+        return self.user.display_name if self.user is not None else (
+            self.person.display_name if self.person is not None else "")
+
     def __repr__(self) -> str:
-        return f"<AttendanceSchedule {self.user_id} at {self.site_id}>"
+        return f"<AttendanceSchedule {self.who_id} at {self.site_id}>"
 
 
 class AttendanceMark(Base, UUIDPrimaryKey):
@@ -209,12 +291,20 @@ class AttendanceMark(Base, UUIDPrimaryKey):
                         "AND distance_m IS NOT NULL AND inside IS NOT NULL)",
                         name="ck_attendance_mark_phone_has_place"),
         Index("ix_attendance_marks_user_day", "user_id", "work_date"),
+        Index("ix_attendance_marks_person_day", "person_id", "work_date"),
         Index("ix_attendance_marks_team_day", "team_id", "work_date"),
         Index("ix_attendance_marks_device", "device"),
+        CheckConstraint("(user_id IS NULL) <> (person_id IS NULL)",
+                        name="ck_attendance_mark_who"),
     )
 
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE")
+    )
+    #: Someone without an account. CASCADE like ``user_id``: their record goes
+    #: only when they are deleted outright, which the API never does.
+    person_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("attendance_people.id", ondelete="CASCADE")
     )
     team_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
@@ -262,18 +352,26 @@ class AttendanceMark(Base, UUIDPrimaryKey):
     user_agent: Mapped[str | None] = mapped_column(String(400))
     #: A random id kept in a cookie on the browser that marked.
     device: Mapped[str | None] = mapped_column(String(64))
-    #: outside, low_accuracy, office_network, new_device, shared_device.
+    #: outside, low_accuracy, office_network, new_device, shared_device,
+    #: other_phone (a personal link used on another phone than its first).
     flags: Mapped[list[str]] = mapped_column(
         JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False
     )
     #: The person's own note; on a manager's mark, the manager's reason.
     note: Mapped[str | None] = mapped_column(String(300))
 
-    user: Mapped[User] = relationship(foreign_keys=[user_id], lazy="joined")
+    user: Mapped[User | None] = relationship(foreign_keys=[user_id], lazy="joined")
+    person: Mapped[AttendancePerson | None] = relationship(
+        foreign_keys=[person_id], lazy="joined"
+    )
     added_by: Mapped[User | None] = relationship(foreign_keys=[added_by_id], lazy="joined")
 
+    @property
+    def who_id(self) -> uuid.UUID:
+        return self.user_id or self.person_id  # type: ignore[return-value]
+
     def __repr__(self) -> str:
-        return f"<AttendanceMark {self.kind} {self.user_id} {self.work_date}>"
+        return f"<AttendanceMark {self.kind} {self.who_id} {self.work_date}>"
 
 
 class AttendancePass(Base, UUIDPrimaryKey):
@@ -321,14 +419,19 @@ class AttendanceExcuse(Base, UUIDPrimaryKey):
     __table_args__ = (
         UniqueConstraint("schedule_id", "work_date", name="uq_attendance_excuse_once"),
         Index("ix_attendance_excuses_team_day", "team_id", "work_date"),
+        CheckConstraint("(user_id IS NULL) <> (person_id IS NULL)",
+                        name="ck_attendance_excuse_who"),
     )
 
     schedule_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("attendance_schedules.id", ondelete="CASCADE"),
         nullable=False,
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE")
+    )
+    person_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("attendance_people.id", ondelete="CASCADE")
     )
     team_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False

@@ -118,6 +118,12 @@ CATALOGUE: Final[tuple[Feature, ...]] = (
             "the workplace once a start time's grace passes (nothing if all are in), and the "
             "day's summary an hour after the team's last shift ends.",
             "Orders, enquiries, people", False, sends=True),
+    Feature("attendance_whatsapp", "Attendance links on WhatsApp",
+            "Anyone with a WhatsApp number on the team page gets their check-in link, the nudge "
+            "and the check-out link on WhatsApp instead of Teams, with their personal link "
+            "(no Microsoft sign-in). Needs WHATSAPP_ACS_CONNECTION_STRING, WHATSAPP_CHANNEL_ID "
+            "and Meta-approved templates; WHATSAPP_TEST_TO sends them all to one number.",
+            "Orders, enquiries, people", False, sends=True),
     Feature("leave_handover", "Leave handover",
             "When someone is away, their tasks closing today or tomorrow are raised with the "
             "team's lead or manager.", "Orders, enquiries, people", False, sends=True),

@@ -207,6 +207,7 @@ FLAG_LABELS: Final = {
     "new_device": "Different phone or browser than usual",
     "shared_device": "Same phone as another person",
     "manager": "Added by a manager",
+    "other_phone": "Not the phone this person's link was first used on",
 }
 
 

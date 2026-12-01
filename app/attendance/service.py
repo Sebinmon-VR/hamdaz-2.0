@@ -23,11 +23,13 @@ from typing import Final
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.attendance import rules
 from app.models.attendance import (
     AttendanceExcuse,
     AttendanceMark,
+    AttendancePerson,
     AttendanceSchedule,
     AttendanceSite,
     MarkKind,
@@ -138,6 +140,50 @@ async def managers_of(session: AsyncSession, team_ids: Iterable[uuid.UUID]
     return out
 
 
+# ── who is on the schedule ─────────────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class Who:
+    """Someone on the schedule: an ERP user, or a person without an account
+    (``AttendancePerson``, added on the team page). ``key`` is whichever id
+    they have; the two never collide."""
+
+    key: uuid.UUID
+    name: str
+    email: str | None = None
+    user_id: uuid.UUID | None = None
+    person_id: uuid.UUID | None = None
+
+    @classmethod
+    def of_user(cls, user: User) -> Who:
+        return cls(user.id, user.display_name, user.email, user_id=user.id)
+
+    @classmethod
+    def of_person(cls, person: AttendancePerson) -> Who:
+        if person.user_id is not None and person.user is not None:
+            return cls.of_user(person.user)
+        return cls(person.id, person.display_name, None, person_id=person.id)
+
+
+def who_of(item: AttendanceSchedule | AttendanceMark | AttendanceExcuse) -> Who:
+    """The person a schedule, mark or excuse belongs to."""
+    if item.user_id is not None:
+        user = getattr(item, "user", None)
+        return Who(item.user_id, user.display_name if user else "", user.email if user else None,
+                   user_id=item.user_id)
+    person = getattr(item, "person", None)
+    return Who(item.person_id, person.display_name if person else "",  # type: ignore[arg-type]
+               None, person_id=item.person_id)
+
+
+def _owned_by(column_user, column_person, who: Who):
+    """A query condition: rows belonging to ``who``."""
+    if who.user_id is not None:
+        return column_user == who.user_id
+    return column_person == who.person_id
+
+
 # ── the day's facts: leave and holidays ────────────────────────────────
 
 
@@ -170,11 +216,12 @@ async def holidays_between(session: AsyncSession, start: date, end: date
     return out
 
 
-async def leave_between(session: AsyncSession, user_ids: Iterable[uuid.UUID], start: date,
-                        end: date) -> dict[tuple[uuid.UUID, date], str]:
+async def leave_between(session: AsyncSession, user_ids: Iterable[uuid.UUID | None],
+                        start: date, end: date) -> dict[tuple[uuid.UUID, date], str]:
     """Approved leave on each day of a stretch: ``whole``, ``morning`` or
-    ``afternoon``, in one query."""
-    ids = list(set(user_ids))
+    ``afternoon``, in one query. Only ERP users file leave; people without an
+    account have none."""
+    ids = list({i for i in user_ids if i is not None})
     if not ids:
         return {}
     rows = await session.scalars(
@@ -203,7 +250,7 @@ class DayRow:
     day: date
     schedule: AttendanceSchedule | None
     team_id: uuid.UUID
-    user: User
+    who: Who
     site_name: str
     office: str
     start_at: datetime
@@ -237,7 +284,7 @@ def _row(schedule: AttendanceSchedule, day: date) -> DayRow:
     office = schedule.site.office
     start_at, end_at = rules.span(day, schedule.starts_at, schedule.ends_at, office)
     return DayRow(
-        day=day, schedule=schedule, team_id=schedule.team_id, user=schedule.user,
+        day=day, schedule=schedule, team_id=schedule.team_id, who=who_of(schedule),
         site_name=schedule.site.name, office=office, start_at=start_at, end_at=end_at,
         grace_minutes=schedule.grace_minutes,
     )
@@ -247,19 +294,23 @@ def _orphan(mark: AttendanceMark) -> DayRow:
     """A mark whose schedule has since been taken off: its day still reads."""
     start = mark.due_at if mark.kind == MarkKind.IN else mark.due_at - timedelta(hours=9)
     end = mark.due_at if mark.kind == MarkKind.OUT else mark.due_at + timedelta(hours=9)
-    return DayRow(day=mark.work_date, schedule=None, team_id=mark.team_id, user=mark.user,
+    return DayRow(day=mark.work_date, schedule=None, team_id=mark.team_id, who=who_of(mark),
                   site_name=mark.site_name, office="AE", start_at=start, end_at=end,
                   grace_minutes=0)
 
 
 def _live(query):
     """Schedules that count: on, at a workplace that is on, for someone whose
-    sign-in is on (a leaver's goes off after their last day)."""
+    sign-in is on (a leaver's goes off after their last day) or, without an
+    account, who hasn't been taken off the team's list."""
+    live_user = aliased(User)
+    live_person = aliased(AttendancePerson)
     return (
         query.join(AttendanceSite, AttendanceSite.id == AttendanceSchedule.site_id)
-        .join(User, User.id == AttendanceSchedule.user_id)
+        .outerjoin(live_user, live_user.id == AttendanceSchedule.user_id)
+        .outerjoin(live_person, live_person.id == AttendanceSchedule.person_id)
         .where(AttendanceSchedule.is_active.is_(True), AttendanceSite.is_active.is_(True),
-               User.is_active.is_(True))
+               or_(live_user.is_active.is_(True), live_person.is_active.is_(True)))
     )
 
 
@@ -277,7 +328,7 @@ async def _fill(session: AsyncSession, rows: dict, *, start: date, end: date,
                 schedules: list[AttendanceSchedule], marks: list[AttendanceMark],
                 excuses: list[AttendanceExcuse], now: datetime) -> list[DayRow]:
     for mark in marks:
-        key = (mark.schedule_id, mark.user_id, mark.work_date)
+        key = (mark.schedule_id, mark.who_id, mark.work_date)
         row = rows.get(key)
         if row is None:
             schedule = next((s for s in schedules if s.id == mark.schedule_id), None)
@@ -288,22 +339,23 @@ async def _fill(session: AsyncSession, rows: dict, *, start: date, end: date,
         else:
             row.check_out = mark
     for excuse in excuses:
-        row = rows.get((excuse.schedule_id, excuse.user_id, excuse.work_date))
+        row = rows.get((excuse.schedule_id, excuse.user_id or excuse.person_id,
+                        excuse.work_date))
         if row is not None:
             row.excuse = excuse
 
     holidays = await holidays_between(session, start, end)
-    leave = await leave_between(session, {r.user.id for r in rows.values()}, start, end)
+    leave = await leave_between(session, {r.who.user_id for r in rows.values()}, start, end)
     for r in rows.values():
-        r.leave = leave.get((r.user.id, r.day))
+        r.leave = leave.get((r.who.user_id, r.day)) if r.who.user_id else None
         r.holiday = holiday_for(holidays.get(r.day, {}), r.office)
     settled = [r.settle(now) for r in rows.values()]
-    settled.sort(key=lambda r: (r.day, r.start_at, r.user.display_name.casefold()))
+    settled.sort(key=lambda r: (r.day, r.start_at, r.who.name.casefold()))
     return settled
 
 
 async def rows_between(session: AsyncSession, *, team_ids: list[uuid.UUID], start: date,
-                       end: date, now: datetime, user_id: uuid.UUID | None = None
+                       end: date, now: datetime, who: Who | None = None
                        ) -> list[DayRow]:
     """Every expected day and every mark between two dates (inclusive), for
     some teams (or one person), settled against ``now``."""
@@ -314,10 +366,12 @@ async def rows_between(session: AsyncSession, *, team_ids: list[uuid.UUID], star
     query = _live(select(AttendanceSchedule))
     marks_q = select(AttendanceMark).where(AttendanceMark.work_date.between(start, end))
     excuses_q = select(AttendanceExcuse).where(AttendanceExcuse.work_date.between(start, end))
-    if user_id is not None:
-        query = query.where(AttendanceSchedule.user_id == user_id)
-        marks_q = marks_q.where(AttendanceMark.user_id == user_id)
-        excuses_q = excuses_q.where(AttendanceExcuse.user_id == user_id)
+    if who is not None:
+        query = query.where(_owned_by(AttendanceSchedule.user_id, AttendanceSchedule.person_id,
+                                      who))
+        marks_q = marks_q.where(_owned_by(AttendanceMark.user_id, AttendanceMark.person_id, who))
+        excuses_q = excuses_q.where(
+            _owned_by(AttendanceExcuse.user_id, AttendanceExcuse.person_id, who))
     else:
         query = query.where(AttendanceSchedule.team_id.in_(team_ids))
         marks_q = marks_q.where(AttendanceMark.team_id.in_(team_ids))
@@ -330,7 +384,7 @@ async def rows_between(session: AsyncSession, *, team_ids: list[uuid.UUID], star
     for day in _days(start, end):
         for s in schedules:
             if _works(s, day) and _started_by(s, day):
-                rows[(s.id, s.user_id, day)] = _row(s, day)
+                rows[(s.id, s.who_id, day)] = _row(s, day)
     return await _fill(session, rows, start=start, end=end, schedules=schedules,
                        marks=marks, excuses=excuses, now=now)
 
@@ -347,16 +401,18 @@ def _day_now(s: AttendanceSchedule, now: datetime) -> date | None:
     return today if _works(s, today) else None
 
 
-async def my_today(session: AsyncSession, user: User, now: datetime) -> list[DayRow]:
+async def my_today(session: AsyncSession, who: Who | User, now: datetime) -> list[DayRow]:
     """The caller's working day on each of their schedules, as of now."""
+    who = who if isinstance(who, Who) else Who.of_user(who)
     schedules = list((await session.scalars(
-        _live(select(AttendanceSchedule)).where(AttendanceSchedule.user_id == user.id)
+        _live(select(AttendanceSchedule)).where(
+            _owned_by(AttendanceSchedule.user_id, AttendanceSchedule.person_id, who))
     )).unique().all())
     rows: dict[tuple[uuid.UUID | None, uuid.UUID, date], DayRow] = {}
     for s in schedules:
         day = _day_now(s, now)
         if day is not None:
-            rows[(s.id, s.user_id, day)] = _row(s, day)
+            rows[(s.id, s.who_id, day)] = _row(s, day)
     if not rows:
         return []
     days = {k[2] for k in rows}
@@ -395,24 +451,26 @@ class Client:
     device: str | None
 
 
-async def _usual_devices(session: AsyncSession, user_id: uuid.UUID) -> set[str]:
+async def _usual_devices(session: AsyncSession, who: Who) -> set[str]:
     rows = await session.scalars(
         select(AttendanceMark.device)
-        .where(AttendanceMark.user_id == user_id, AttendanceMark.device.is_not(None))
+        .where(_owned_by(AttendanceMark.user_id, AttendanceMark.person_id, who),
+               AttendanceMark.device.is_not(None))
         .order_by(AttendanceMark.at.desc())
         .limit(USUAL_DEVICES_FROM)
     )
     return {d for d in rows.all() if d}
 
 
-async def _shared_device(session: AsyncSession, user_id: uuid.UUID, device: str | None,
+async def _shared_device(session: AsyncSession, who: Who, device: str | None,
                          now: datetime) -> bool:
     """This phone marked for somebody else lately: one person marking for two."""
     if not device:
         return False
+    mine = _owned_by(AttendanceMark.user_id, AttendanceMark.person_id, who)
     found = await session.scalar(
         select(AttendanceMark.id).where(
-            AttendanceMark.device == device, AttendanceMark.user_id != user_id,
+            AttendanceMark.device == device, ~mine,
             AttendanceMark.at >= now - SHARED_DEVICE_WINDOW,
         ).limit(1)
     )
@@ -428,12 +486,17 @@ async def _existing(session: AsyncSession, schedule_id: uuid.UUID, day: date
     return {m.kind: m for m in rows}
 
 
-async def make_mark(session: AsyncSession, *, user: User, data: MarkInput, client: Client,
-                    now: datetime) -> AttendanceMark:
+async def make_mark(session: AsyncSession, *, user: User | None = None, who: Who | None = None,
+                    data: MarkInput, client: Client, now: datetime,
+                    extra_flags: Iterable[str] = ()) -> AttendanceMark:
+    """A check-in or check-out from the phone. ``who`` is the person (``user``
+    is the same for a signed-in caller); ``extra_flags`` adds what only the
+    caller knows — ``other_phone`` from a personal link."""
+    who = who or Who.of_user(user)  # type: ignore[arg-type]
     if data.kind not in (MarkKind.IN, MarkKind.OUT):
         raise AttendanceError("A mark is a check-in or a check-out.")
     schedule = await session.get(AttendanceSchedule, data.schedule_id)
-    if schedule is None or schedule.user_id != user.id:
+    if schedule is None or schedule.who_id != who.key:
         raise AttendanceError("That isn't one of your schedules.", 404)
     site = schedule.site
     if not schedule.is_active or not site.is_active:
@@ -462,7 +525,8 @@ async def make_mark(session: AsyncSession, *, user: User, data: MarkInput, clien
 
     due = start_at if data.kind == MarkKind.IN else end_at
     mark = AttendanceMark(
-        user_id=user.id, team_id=schedule.team_id, schedule_id=schedule.id, site_id=site.id,
+        user_id=who.user_id, person_id=who.person_id, team_id=schedule.team_id,
+        schedule_id=schedule.id, site_id=site.id,
         site_name=site.name, work_date=day, kind=data.kind, at=now, recorded_at=now,
         source=MarkSource.PHONE, due_at=due, minutes_from_due=rules.minutes_after(now, due),
         latitude=data.latitude, longitude=data.longitude, accuracy_m=data.accuracy_m,
@@ -472,8 +536,9 @@ async def make_mark(session: AsyncSession, *, user: User, data: MarkInput, clien
         flags=rules.flags(
             inside=place.inside, accuracy=data.accuracy_m, ip=client.ip,
             office_ips=rules.parse_ips(site.office_ips), device=client.device,
-            usual_devices=await _usual_devices(session, user.id),
-            shared_device=await _shared_device(session, user.id, client.device, now)),
+            usual_devices=await _usual_devices(session, who),
+            shared_device=await _shared_device(session, who, client.device, now))
+        + [f for f in extra_flags if f],
         note=(data.note or "").strip()[:300] or None,
     )
     session.add(mark)
@@ -498,7 +563,7 @@ def _reason(text: str | None) -> str:
 def _correctable_day(schedule: AttendanceSchedule, day: date, now: datetime) -> None:
     if not _works(schedule, day):
         raise AttendanceError(
-            f"{schedule.user.display_name} isn't on this schedule on {day:%a %d %b}.", 422)
+            f"{schedule.who_name} isn't on this schedule on {day:%a %d %b}.", 422)
     start_at, _ = rules.span(day, schedule.starts_at, schedule.ends_at, schedule.site.office)
     if start_at - rules.IN_OPENS > now:
         raise AttendanceError("That day hasn't come yet.", 422)
@@ -537,7 +602,8 @@ async def add_manual_mark(session: AsyncSession, *, actor: User,
         raise AttendanceError("The check-in has to be before the check-out.", 422)
     due = start_at if kind == MarkKind.IN else end_at
     mark = AttendanceMark(
-        user_id=schedule.user_id, team_id=schedule.team_id, schedule_id=schedule.id,
+        user_id=schedule.user_id, person_id=schedule.person_id, team_id=schedule.team_id,
+        schedule_id=schedule.id,
         site_id=schedule.site_id, site_name=schedule.site.name, work_date=day, kind=kind,
         at=moment, recorded_at=now, source=MarkSource.MANAGER, added_by_id=actor.id,
         due_at=due, minutes_from_due=rules.minutes_after(moment, due),
@@ -566,8 +632,8 @@ async def excuse_day(session: AsyncSession, *, actor: User, schedule: Attendance
     why = _reason(reason)
     _correctable_day(schedule, day, now)
     excuse = AttendanceExcuse(schedule_id=schedule.id, user_id=schedule.user_id,
-                              team_id=schedule.team_id, work_date=day, reason=why,
-                              added_by_id=actor.id, created_at=now)
+                              person_id=schedule.person_id, team_id=schedule.team_id,
+                              work_date=day, reason=why, added_by_id=actor.id, created_at=now)
     excuse.added_by = actor
     session.add(excuse)
     try:
@@ -588,12 +654,15 @@ class LinkDue:
     kind: str
     schedule_id: uuid.UUID
     work_date: date
-    email: str
+    #: None for someone without an account (no Teams): WhatsApp or nothing.
+    email: str | None
     name: str
     site_name: str
     office: str
     start_at: datetime
     end_at: datetime
+    user_id: uuid.UUID | None = None
+    person_id: uuid.UUID | None = None
 
 
 async def links_due(session: AsyncSession, now: datetime) -> list[LinkDue]:
@@ -635,7 +704,7 @@ async def links_due(session: AsyncSession, now: datetime) -> list[LinkDue]:
 
     out: list[LinkDue] = []
     for s, day, start_at, end_at in candidates:
-        if (s.id, day) in excused or leave.get((s.user_id, day)) == "whole":
+        if (s.id, day) in excused or (s.user_id and leave.get((s.user_id, day)) == "whole"):
             continue
         if holiday_for(holidays.get(day, {}), s.site.office):
             continue
@@ -649,9 +718,11 @@ async def links_due(session: AsyncSession, now: datetime) -> list[LinkDue]:
                            grace_minutes=s.grace_minutes, has_in=has_in):
             kinds.append("nudge")
         out.extend(
-            LinkDue(kind=k, schedule_id=s.id, work_date=day, email=s.user.email.lower(),
-                    name=s.user.display_name, site_name=s.site.name, office=s.site.office,
-                    start_at=start_at, end_at=end_at)
+            LinkDue(kind=k, schedule_id=s.id, work_date=day,
+                    email=s.user.email.lower() if s.user is not None else None,
+                    name=s.who_name, site_name=s.site.name, office=s.site.office,
+                    start_at=start_at, end_at=end_at, user_id=s.user_id,
+                    person_id=s.person_id)
             for k in kinds
         )
     return out

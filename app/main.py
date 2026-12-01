@@ -22,7 +22,9 @@ from app.ariba.mailer import AribaMailer
 from app.ariba.router import router as ariba_router
 from app.ariba.worker import AribaWorker
 from app.assignment.router import router as assignment_router
+from app.attendance.links import router as attendance_links_router
 from app.attendance.page import router as attendance_page_router
+from app.attendance.people import router as attendance_people_router
 from app.attendance.router import router as attendance_router
 from app.auth.oidc import EntraOIDC
 from app.auth.router import router as auth_router
@@ -380,6 +382,9 @@ def create_app() -> FastAPI:
     # The check-in page and its JSON. The page is served here, not by the
     # frontend: see app/attendance/page.py for why.
     app.include_router(attendance_page_router, prefix=settings.api_prefix)
+    app.include_router(attendance_links_router, prefix=settings.api_prefix)
+    # Before the main attendance router: "/attendance/people" is its own.
+    app.include_router(attendance_people_router, prefix=settings.api_prefix)
     app.include_router(attendance_router, prefix=settings.api_prefix)
     app.include_router(hr_staff_router, prefix=settings.api_prefix)
     app.include_router(hr_calendar_router, prefix=settings.api_prefix)
