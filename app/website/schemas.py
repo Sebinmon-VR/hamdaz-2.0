@@ -68,3 +68,31 @@ class EnquiryUpdateIn(BaseModel):
     status: WebsiteEnquiryStatus | None = None
     assigned_to_id: uuid.UUID | None = None
     notes: str | None = Field(default=None, max_length=10_000)
+
+
+class RecipientOut(PersonOut):
+    """Somebody who can be picked to be told."""
+
+    #: Can open the enquiries page, so the link in the message works for them.
+    can_open: bool
+
+
+class EnquirySettingsOut(BaseModel):
+    """Who is told about a new enquiry, and how."""
+
+    recipient_ids: list[uuid.UUID]
+    by_email: bool
+    by_teams: bool
+    #: The mailbox the mail goes from, and the Teams account that messages.
+    sender: str
+    can_edit: bool
+    updated_at: datetime | None
+    updated_by: str | None
+    #: Everyone who can be picked: every active user.
+    people: list[RecipientOut]
+
+
+class EnquirySettingsIn(BaseModel):
+    recipient_ids: list[uuid.UUID] = Field(default_factory=list, max_length=25)
+    by_email: bool = True
+    by_teams: bool = True

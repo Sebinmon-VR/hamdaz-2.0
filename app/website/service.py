@@ -27,7 +27,7 @@ from app.models.notification import NotificationKind
 from app.models.role import Role, UserRole
 from app.models.team import TeamMembership
 from app.models.user import User
-from app.models.website import WebsiteEnquiry, WebsiteEnquiryStatus
+from app.models.website import WebsiteEnquiry, WebsiteEnquirySettings, WebsiteEnquiryStatus
 from app.notifications.service import notify, send_to_teams
 from app.roles.catalogue import ROLE_MODULES, SUPER_ADMIN
 from app.website import MODULE_KEY
@@ -40,6 +40,8 @@ _EMAIL: Final = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 #: The campaign tags the website forwards from the landing page's address.
 ATTRIBUTION_KEYS: Final = ("utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "gclid")
 MAX_TOPICS: Final = 12
+#: More than this many people told is a list, not a pick.
+MAX_RECIPIENTS: Final = 25
 
 
 class EnquiryInputError(Exception):
@@ -276,6 +278,62 @@ async def update(
     return row
 
 
+# ── who is told (the settings on the page) ─────────────────────────────
+
+
+async def get_settings(session: AsyncSession) -> WebsiteEnquirySettings:
+    """The one row; nobody picked, email and Teams on, while none is saved."""
+    row = await session.get(WebsiteEnquirySettings, 1)
+    if row is not None:
+        return row
+    return WebsiteEnquirySettings(id=1, recipient_ids=[], by_email=True, by_teams=True)
+
+
+async def save_settings(
+    session: AsyncSession,
+    *,
+    recipient_ids: list[uuid.UUID],
+    by_email: bool,
+    by_teams: bool,
+    by: User,
+) -> WebsiteEnquirySettings:
+    wanted = list(dict.fromkeys(recipient_ids))
+    if len(wanted) > MAX_RECIPIENTS:
+        raise EnquiryError(f"Pick at most {MAX_RECIPIENTS} people.")
+    if wanted:
+        found = set((await session.scalars(
+            select(User.id).where(User.id.in_(wanted), User.is_active.is_(True))
+        )).all())
+        if any(i not in found for i in wanted):
+            raise EnquiryError(
+                "Somebody picked is not an active user any more. Reload and pick again."
+            )
+    row = await session.get(WebsiteEnquirySettings, 1)
+    if row is None:
+        row = WebsiteEnquirySettings(id=1)
+        session.add(row)
+    row.recipient_ids = wanted
+    row.by_email = by_email
+    row.by_teams = by_teams
+    row.updated_by_id = by.id
+    await session.flush()
+    await session.refresh(row)
+    return row
+
+
+async def recipients(session: AsyncSession, row: WebsiteEnquirySettings) -> list[User]:
+    """The people picked who are still active, by name. A deactivated one is
+    skipped here, not removed from the row."""
+    if not row.recipient_ids:
+        return []
+    found = await session.scalars(
+        select(User)
+        .where(User.id.in_(row.recipient_ids), User.is_active.is_(True))
+        .order_by(User.display_name)
+    )
+    return [u for u in found.unique().all() if u.email]
+
+
 # ── telling people ─────────────────────────────────────────────────────
 
 
@@ -335,6 +393,14 @@ async def tell(teller: Teller, enquiry_id: uuid.UUID) -> None:
     Never raises: the visitor has been thanked and the row is stored, so a mail
     server or a webhook that is down costs a notice, not the enquiry. Each
     channel is tried whatever happened to the one before it.
+
+    One rule (the user, 2026-12-01: "only rule is if the user is in list send
+    the enquiries"): the people picked on the page are told, nobody else.
+    The in-app notice, the mail (from IT Support) and Teams (the IT Support
+    worker's, in ``app.website.teams``: it holds the Teams sign-in). Nobody
+    picked: nobody is told; the enquiry is still on the page.
+    ``WEBSITE_ENQUIRY_SENDER`` and ``WEBSITE_ENQUIRY_RECIPIENTS`` are no
+    longer read.
     """
     settings = teller.settings
     try:
@@ -347,10 +413,11 @@ async def tell(teller: Teller, enquiry_id: uuid.UUID) -> None:
             who = f"{row.name}{f', {row.company}' if row.company else ''}"
             title = f"Website enquiry from {who}"
             body = row.message[:500]
-            people = await people_who_can_see(session)
+            config = await get_settings(session)
+            chosen = await recipients(session, config)
             await notify(
                 session,
-                users=people,
+                users=chosen,
                 kind=NotificationKind.WEBSITE_ENQUIRY,
                 title=title,
                 body=body,
@@ -360,6 +427,8 @@ async def tell(teller: Teller, enquiry_id: uuid.UUID) -> None:
                 payload={"email": row.email, "phone": row.phone, "topics": row.topics},
             )
             await session.commit()
+            picked = [u.email for u in chosen]
+            by_email = config.by_email
             mail_html = _mail_html(row, link)
             reply_to = [row.email] if row.email else None
             facts = {
@@ -376,18 +445,18 @@ async def tell(teller: Teller, enquiry_id: uuid.UUID) -> None:
             title=title, body=body, facts=facts, link=link,
         )
 
-    recipients = settings.website_enquiry_recipient_list
-    if not settings.website_enquiry_sender or teller.mailer is None or not recipients:
-        logger.info(
-            "website enquiry %s: no email sent (%s)", enquiry_id,
-            "WEBSITE_ENQUIRY_SENDER is not set" if not settings.website_enquiry_sender
-            else "no mailer" if teller.mailer is None else "no recipients",
-        )
+    sender = settings.it_support_email.strip()
+    why_not = ("nobody is picked on the page" if not picked
+               else "email is off on the page" if not by_email
+               else "IT_SUPPORT_EMAIL is not set" if not sender
+               else "no mailer" if teller.mailer is None else "")
+    if why_not or teller.mailer is None:
+        logger.info("website enquiry %s: no email sent (%s)", enquiry_id, why_not)
         return
     try:
         await teller.mailer.send(
-            sender=settings.website_enquiry_sender,
-            recipients=recipients,
+            sender=sender,
+            recipients=picked,
             subject=title,
             html=mail_html,
             reply_to=reply_to,

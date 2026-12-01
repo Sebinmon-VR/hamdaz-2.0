@@ -18,8 +18,8 @@ import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, text
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, Timestamped, UUIDPrimaryKey
@@ -88,3 +88,32 @@ class WebsiteEnquiry(Base, UUIDPrimaryKey, Timestamped):
 
     assigned_to: Mapped[User | None] = relationship(foreign_keys=[assigned_to_id], lazy="joined")
     handled_by: Mapped[User | None] = relationship(foreign_keys=[handled_by_id], lazy="joined")
+
+
+class WebsiteEnquirySettings(Base, Timestamped):
+    """Who is told when an enquiry comes in: one row, set on the enquiries page.
+
+    The people are picked by hand (the user, 2026-12-01: "it should go to
+    specific persons i give in the settings in that page") and only they are
+    told: in the app, by email and in Teams, the last two from IT Support.
+    Nobody else, and nobody at all while none is picked.
+    """
+
+    __tablename__ = "website_enquiry_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    #: The people told, by user id. A user since deactivated is skipped when
+    #: read, not removed, so turning them back on brings them back.
+    recipient_ids: Mapped[list[uuid.UUID]] = mapped_column(
+        ARRAY(UUID(as_uuid=True)), default=list, server_default=text("'{}'::uuid[]"),
+        nullable=False,
+    )
+    by_email: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    by_teams: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )

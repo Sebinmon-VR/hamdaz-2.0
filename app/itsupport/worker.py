@@ -87,6 +87,7 @@ from app.models.team import Team, TeamMembership
 from app.models.user import User
 from app.proposals.oversight import TeamTasksCache
 from app.proposals.sharepoint import SharePointProposals
+from app.website import teams as website_teams
 
 logger = logging.getLogger("hamdaz.itsupport")
 
@@ -1488,6 +1489,7 @@ class ITSupportWorker:
         # below can take a while (see app/attendance/teams.py).
         return [("attendance links", lambda chats: attendance_teams.send_links(self)),
                 ("attendance alerts", lambda chats: attendance_teams.send_alerts(self)),
+                ("new website enquiries", lambda chats: website_teams.send_new(self)),
                 ("refresh work", self._refresh_work), ("notes", self._update_notes),
                 ("morning brief", self._morning_briefs), ("due check-ins", self._due_check_ins),
                 ("daily asks", bound(jobs.daily_asks)), ("team briefs", bound(jobs.team_briefs)),
