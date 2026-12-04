@@ -1128,6 +1128,27 @@ class QuoteApprovalSettings(Base, Timestamped):
     )
 
 
+class QuoteAgentSettings(Base, Timestamped):
+    """The quote agent on the quote page, on or off for everyone. One row, id 1.
+
+    The switch a super admin pulls when the agent misbehaves, without a deploy.
+    Off, the quote page shows neither "Fill with the agent" nor the agent's
+    icon; nothing else on a quote changes, and nothing it already saved is
+    undone. No row yet reads as on: the row is made the first time somebody
+    switches it.
+    """
+
+    __tablename__ = "quote_agent_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+
 class QuoteAICall(Base, UUIDPrimaryKey, Timestamped):
     """One call to a text model made while reading this quote's documents.
 

@@ -126,6 +126,7 @@ from app.models.labels import Label, LabelAssignment, LabelKind, LabelSource
 from app.models.leave import LeaveRequest, LeaveSettings, LeaveStatus, LeaveType
 from app.models.quoting import (
     CommentTarget,
+    QuoteAgentSettings,
     QuoteAICall,
     QuoteApprovalSettings,
     QuoteComment,
@@ -282,6 +283,7 @@ __all__ = [
     "OpeningStatus",
     "PerformanceReview",
     "QuoteAICall",
+    "QuoteAgentSettings",
     "QuoteApprovalSettings",
     "QuoteComment",
     "QuoteComparison",

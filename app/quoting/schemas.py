@@ -629,6 +629,19 @@ class ApprovalRecipientsOut(BaseModel):
     recipients: list[str]
 
 
+class AgentSettingsIn(BaseModel):
+    """The quote agent on the quote page, on or off for everyone."""
+
+    enabled: bool
+
+
+class AgentSettingsOut(AgentSettingsIn):
+    updated_at: datetime | None = None
+    updated_by_name: str | None = None
+    #: Whether the person asking may switch it (super admins).
+    may_change: bool = False
+
+
 class ApprovalSettingsOut(ApprovalSettingsIn):
     updated_at: datetime | None = None
     updated_by_name: str | None = None

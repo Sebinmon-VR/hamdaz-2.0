@@ -76,6 +76,7 @@ from app.intake.graph_mail import MailReader
 from app.models.comparison import QuoteSource, SupplierQuoteItem
 from app.models.quoting import (
     DocumentKind,
+    QuoteAgentSettings,
     QuoteAICall,
     QuoteRequest,
     QuoteStatus,
@@ -105,6 +106,8 @@ from app.quoting.fx import FxUnavailableError, zoho_rate
 from app.quoting.mailer import QuoteMailer
 from app.quoting.probability import WinRates
 from app.quoting.schemas import (
+    AgentSettingsIn,
+    AgentSettingsOut,
     AICallOut,
     AIModelTotalOut,
     AIUsageOut,
@@ -546,6 +549,61 @@ async def update_approval_settings(
     await session.flush()
     logger.info("approval mail settings changed by %s", user.email)
     return await _approval_settings_out(session, row)
+
+
+# ── the quote agent, on or off for everyone — before /{request_id} ────
+
+
+async def _agent_settings_out(
+    session: AsyncSession, row: QuoteAgentSettings | None, roles: set[str]
+) -> AgentSettingsOut:
+    updated_by = await session.get(User, row.updated_by_id) if row and row.updated_by_id else None
+    return AgentSettingsOut(
+        # No row yet is on: the row is made the first time somebody switches it.
+        enabled=row.enabled if row is not None else True,
+        updated_at=row.updated_at if row is not None else None,
+        updated_by_name=updated_by.display_name if updated_by else None,
+        may_change=SUPER_ADMIN in set(roles),
+    )
+
+
+@router.get(
+    "/agent-settings",
+    response_model=AgentSettingsOut,
+    summary="Whether the quote agent is on",
+)
+async def read_agent_settings(
+    _user: CurrentUser, roles: CurrentRoles, session: Session
+) -> AgentSettingsOut:
+    """Read by every quote page: the agent shows only while this says on."""
+    return await _agent_settings_out(session, await session.get(QuoteAgentSettings, 1), roles)
+
+
+@router.put(
+    "/agent-settings",
+    response_model=AgentSettingsOut,
+    summary="Switch the quote agent on or off for everyone",
+)
+async def update_agent_settings(
+    payload: AgentSettingsIn, user: CurrentUser, roles: CurrentRoles, session: Session
+) -> AgentSettingsOut:
+    if SUPER_ADMIN not in set(roles):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a super admin can switch the quote agent on or off.",
+        )
+    row = await session.get(QuoteAgentSettings, 1)
+    if row is None:
+        row = QuoteAgentSettings(id=1)
+        session.add(row)
+    row.enabled = payload.enabled
+    row.updated_by_id = user.id
+    await session.flush()
+    # The timestamps are the database's; read them back now rather than
+    # lazily later, which in async is a MissingGreenlet.
+    await session.refresh(row)
+    logger.info("quote agent switched %s by %s", "on" if payload.enabled else "off", user.email)
+    return await _agent_settings_out(session, row, roles)
 
 
 @router.get(
