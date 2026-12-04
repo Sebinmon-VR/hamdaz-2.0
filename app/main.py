@@ -75,6 +75,7 @@ from app.notifications.router import router as notifications_router
 from app.nova.bot import TeamsBot
 from app.nova.chat import NovaChat
 from app.nova.router import router as nova_router
+from app.page_agent.router import router as page_agent_router
 from app.payroll.invoice_router import router as payroll_invoice_router
 from app.payroll.mailer import PayrollMailer
 from app.payroll.router import router as payroll_router
@@ -375,6 +376,7 @@ def create_app() -> FastAPI:
     app.include_router(assignment_router, prefix=settings.api_prefix)
     app.include_router(analytics_router, prefix=settings.api_prefix)
     app.include_router(quoting_router, prefix=settings.api_prefix)
+    app.include_router(page_agent_router, prefix=settings.api_prefix)
     app.include_router(enquiries_router, prefix=settings.api_prefix)
     if AGENTS_ENABLED:  # paused: see app/agents/__init__.py
         app.include_router(agents_router, prefix=settings.api_prefix)

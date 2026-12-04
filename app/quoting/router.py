@@ -636,7 +636,7 @@ async def agent_chat_reply(
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "AI for the quote agent is switched off. "
-            "A super admin can switch it on at Admin > Quote agent.",
+            "A super admin can switch it on at Admin > Agent.",
         )
     if model is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No text model is configured.")
