@@ -669,14 +669,16 @@ def build_up(  # noqa: C901 - one pass over the lines, in the order it is explai
                     (item.rate - supplier_each) / item.rate * 100
                     if item.rate and item.rate > 0 else None
                 )
+                name = item.name if len(item.name) <= 45 else f"{item.name[:42].rstrip(' ,;-')}…"
                 findings.append(Finding(
-                    GAP, "Cost above the supplier's price, not explained",
-                    f"Line {n} ({item.name}) costs {cur} {_n(cost)} a unit: the supplier's "
-                    f"{_n(supplier_each)}{f' plus {charge_text}' if mode != 'none' else ''} "
-                    f"leaves {_n(gap)} a unit ({cur} {_n(gap * qty)} in all) with no source. "
-                    f"Margin shown {_pct(shown.margin_percent if shown else None)}; on the "
-                    f"supplier's price {_pct(real.quantize(_CENT) if real is not None else None)}"
-                    f". Say what it is, or put it on the Landed cost tab.",
+                    GAP, "Cost above the supplier's price",
+                    f"Line {n}, {name}: costed {cur} {_n(cost)} each, supplier "
+                    f"{cur} {_n(supplier_each)}"
+                    f"{f' plus {charge_text}' if mode != 'none' else ''}. "
+                    f"{cur} {_n(gap)} each ({cur} {_n(gap * qty)} total) has no reason. "
+                    f"Margin {_pct(shown.margin_percent if shown else None)} "
+                    f"({_pct(real.quantize(_CENT) if real is not None else None)} on the "
+                    f"supplier's price).",
                     n,
                 ))
                 note = "over the price, unexplained"
@@ -1453,16 +1455,18 @@ def summary_of(findings: list[Finding]) -> str:
     warns = sum(1 for f in findings if f.severity == WARN)
     parts = []
     if errors:
-        parts.append(f"{errors} mistake{'s' if errors > 1 else ''}")
+        parts.append(f"{errors} mistake{'s' if errors > 1 else ''} to fix")
     if gaps:
-        parts.append(f"{gaps} margin gap{'s' if gaps > 1 else ''} to explain")
+        parts.append(f"{gaps} cost{'s need' if gaps > 1 else ' needs'} a reason")
     if parts:
         if warns:
-            parts.append(f"{warns} thing{'s' if warns > 1 else ''} to check")
-        head = ", ".join(parts[:-1]) + (" and " if len(parts) > 1 else "") + parts[-1]
-        return f"{head[0].upper()}{head[1:]}." if errors else f"No mistakes: {head}."
+            parts.append(f"{warns} small thing{'s' if warns > 1 else ''} to look at")
+        head = ", ".join(parts[:-1]) + (", and " if len(parts) > 1 else "") + parts[-1]
+        said = f"{head[0].upper()}{head[1:]}."
+        return said if errors else f"No mistakes. {said}"
     if warns:
-        return f"No mistakes. {warns} thing{'s' if warns > 1 else ''} to check before approving."
+        things = f"{warns} small thing{'s' if warns > 1 else ''}"
+        return f"No mistakes. {things} to look at before approving."
     return "No problems found: every cost is explained by the supplier's quote and the sums add up."
 
 

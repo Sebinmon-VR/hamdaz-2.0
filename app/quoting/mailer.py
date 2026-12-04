@@ -188,11 +188,15 @@ def _body(
     )
 
 
+#: (the bar down the left and the heading, what the result says). Mid-tone colours
+#: on no background: a tinted box goes grey in a mail app's dark mode and leaves
+#: its coloured text hard to read; these read the same in light and dark. No red
+#: (the user, 2026-12-04: "the red feels bad").
 _VERDICT_COLOURS = {
-    "ok": ("#e3f4ea", "#1f6b3a"),
-    "check": ("#fdf1dc", "#8a5a00"),
-    "problem": ("#fde2e1", "#a32d2d"),
-    "gap": ("#fdf0f6", "#b8226a"),
+    "ok": ("#16a34a", "All good"),
+    "check": ("#2563eb", "A few things to look at"),
+    "problem": ("#ea580c", "Mistakes to fix"),
+    "gap": ("#2563eb", "A cost needs a reason"),
 }
 
 
@@ -201,7 +205,7 @@ def _verification_block(verification: QuoteVerification | None) -> str:
     reads one line should read this one. The whole report is attached."""
     if verification is None:
         return ""
-    background, colour = _VERDICT_COLOURS.get(verification.verdict, _VERDICT_COLOURS["check"])
+    colour, result = _VERDICT_COLOURS.get(verification.verdict, _VERDICT_COLOURS["check"])
     text = html.escape(verification.summary)
     if verification.sent_anyway_at is not None:
         who = (
@@ -215,23 +219,24 @@ def _verification_block(verification: QuoteVerification | None) -> str:
         f for f in verification.findings if f.get("severity") in ("error", "gap")
     ][:6]
     items = "".join(
-        f"<li>{'Margin gap — ' if f.get('severity') == 'gap' else ''}"
-        f"{html.escape(str(f.get('title') or ''))}: "
+        f"<li style='margin:4px 0'><b>{html.escape(str(f.get('title') or ''))}.</b> "
         f"{html.escape(str(f.get('detail') or ''))}</li>"
         for f in shown
     )
     explained = (verification.figures or {}).get("explanation") or {}
     why = (
-        f"<div style='margin-top:6px'><b>{html.escape(str(explained.get('by') or 'The sender'))}"
-        f" explains:</b> {html.escape(str(explained.get('text') or ''))}</div>"
+        f"<div style='margin-top:8px'><b>{html.escape(str(explained.get('by') or 'The sender'))}"
+        f"'s reason:</b> {html.escape(str(explained.get('text') or ''))}</div>"
         if explained.get("text") else ""
     )
     return (
-        f"<div style='background:{background};color:{colour};padding:10px 12px;"
-        f"border-radius:6px;margin:10px 0 14px'><b>Verification:</b> {text}"
+        f"<div style='border-left:4px solid {colour};padding:6px 0 6px 12px;margin:10px 0 16px'>"
+        f"<div style='color:{colour};font-weight:bold;font-size:15px'>Quote check: {result}</div>"
+        f"<div style='margin-top:4px'>{text}</div>"
         + (f"<ul style='margin:6px 0 0 18px;padding:0'>{items}</ul>" if items else "")
         + why
-        + "<div style='font-size:12px;margin-top:4px'>The verification report is attached.</div>"
+        + "<div style='font-size:12px;margin-top:6px;opacity:.75'>"
+        "The full check report is attached (PDF).</div>"
         "</div>"
     )
 
