@@ -88,6 +88,7 @@ from app.proposals import mirror
 from app.proposals.router import get_sharepoint
 from app.proposals.sharepoint import SharePointError, SharePointProposals
 from app.quoting import (
+    agent_chat,
     bidpack,
     costing,
     details_reader,
@@ -106,6 +107,8 @@ from app.quoting.fx import FxUnavailableError, zoho_rate
 from app.quoting.mailer import QuoteMailer
 from app.quoting.probability import WinRates
 from app.quoting.schemas import (
+    AgentChatIn,
+    AgentChatOut,
     AgentSettingsIn,
     AgentSettingsOut,
     AICallOut,
@@ -561,6 +564,7 @@ async def _agent_settings_out(
     return AgentSettingsOut(
         # No row yet is on: the row is made the first time somebody switches it.
         enabled=row.enabled if row is not None else True,
+        ai_enabled=row.ai_enabled if row is not None else False,
         updated_at=row.updated_at if row is not None else None,
         updated_by_name=updated_by.display_name if updated_by else None,
         may_change=SUPER_ADMIN in set(roles),
@@ -596,14 +600,69 @@ async def update_agent_settings(
     if row is None:
         row = QuoteAgentSettings(id=1)
         session.add(row)
-    row.enabled = payload.enabled
+    if payload.enabled is not None:
+        row.enabled = payload.enabled
+    if payload.ai_enabled is not None:
+        row.ai_enabled = payload.ai_enabled
     row.updated_by_id = user.id
     await session.flush()
     # The timestamps are the database's; read them back now rather than
     # lazily later, which in async is a MissingGreenlet.
     await session.refresh(row)
-    logger.info("quote agent switched %s by %s", "on" if payload.enabled else "off", user.email)
+    logger.info("quote agent: enabled=%s ai=%s, by %s", row.enabled, row.ai_enabled, user.email)
     return await _agent_settings_out(session, row, roles)
+
+
+@router.post(
+    "/{request_id}/agent-chat",
+    response_model=AgentChatOut,
+    summary="The quote agent's reply to what was typed",
+)
+async def agent_chat_reply(
+    request_id: uuid.UUID,
+    payload: AgentChatIn,
+    user: CurrentUser,
+    roles: CurrentRoles,
+    session: Session,
+    model: Model,
+) -> AgentChatOut:
+    """Answered from the quote as the page shows it. The actions come back to
+    the page, which makes each one in its own fields and saves: nothing here
+    writes to the quote. Each model call is filed against the quote."""
+    switch = await session.get(QuoteAgentSettings, 1)
+    if switch is not None and not switch.enabled:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "The quote agent is switched off.")
+    if switch is None or not switch.ai_enabled:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "AI for the quote agent is switched off. "
+            "A super admin can switch it on at Admin > Quote agent.",
+        )
+    if model is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No text model is configured.")
+    request = await _load(session, request_id)
+    out = await _out(session, request, user=user, roles=roles)
+    try:
+        latest = await _latest_check(session, request.id)
+    except Exception:  # noqa: BLE001 - the chat stands without the last check
+        latest = None
+    turns = [(t.role, t.text) for t in payload.messages]
+    text = agent_chat.prompt(out, turns, [n for n in payload.notes if n.strip()], latest)
+    with llm.capture() as calls:
+        answer = await model.ask(
+            system=agent_chat.SYSTEM,
+            user=text,
+            max_tokens=1500,
+            claude_model=get_settings().quote_check_model,
+            check=agent_chat.check,
+            label=f"Quote agent · {request.reference or request.title}",
+            reasoning_effort="low",
+        )
+    _keep_ai_calls(session, request, user, "agent_chat", calls)
+    if answer is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No model answered this time.")
+    reply, actions = agent_chat.clean(answer.payload)
+    return AgentChatOut(reply=reply, actions=actions, who=answer.who)
 
 
 @router.get(

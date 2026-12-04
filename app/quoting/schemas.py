@@ -630,16 +630,47 @@ class ApprovalRecipientsOut(BaseModel):
 
 
 class AgentSettingsIn(BaseModel):
-    """The quote agent on the quote page, on or off for everyone."""
+    """The quote agent on the quote page, on or off for everyone. Either or both."""
 
+    enabled: bool | None = None
+    #: Typed messages understood by a text model.
+    ai_enabled: bool | None = None
+
+
+class AgentSettingsOut(BaseModel):
     enabled: bool
-
-
-class AgentSettingsOut(AgentSettingsIn):
+    ai_enabled: bool = False
     updated_at: datetime | None = None
     updated_by_name: str | None = None
     #: Whether the person asking may switch it (super admins).
     may_change: bool = False
+
+
+class AgentTurnIn(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=4000)
+
+
+class AgentChatIn(BaseModel):
+    """The conversation so far, the person's message last, and what was noted in it."""
+
+    messages: list[AgentTurnIn] = Field(min_length=1, max_length=40)
+    notes: list[str] = Field(default_factory=list, max_length=30)
+
+
+class AgentActionOut(BaseModel):
+    kind: str
+    value: float | str | None = None
+    label: str | None = None
+    amount: float | None = None
+    stage: str | None = None
+
+
+class AgentChatOut(BaseModel):
+    reply: str
+    actions: list[AgentActionOut] = Field(default_factory=list)
+    #: Which model answered: "groq:openai/gpt-oss-120b", "anthropic:claude-haiku-5-5".
+    who: str | None = None
 
 
 class ApprovalSettingsOut(ApprovalSettingsIn):

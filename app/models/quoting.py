@@ -1144,6 +1144,11 @@ class QuoteAgentSettings(Base, Timestamped):
     enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=text("true"), nullable=False
     )
+    #: Typed messages understood by a text model (free tiers first, Claude
+    #: after). Off: the agent's own rules only. Off until a super admin says.
+    ai_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
