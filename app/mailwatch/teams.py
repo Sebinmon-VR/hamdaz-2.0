@@ -35,8 +35,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import html
+import io
 import json
 import logging
 import re
@@ -44,7 +46,7 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
@@ -453,12 +455,33 @@ class TeamsPoster:
         for email in wanted:
             response = await self._http.get(
                 f"{GRAPH_BASE}/users/{email}",
-                params={"$select": "id,displayName,userPrincipalName"},
+                params={"$select": "id,displayName,userPrincipalName,jobTitle,department"},
                 headers=headers,
             )
             if response.status_code == 200:
-                out[email] = response.json()
+                entry = response.json()
+                entry["photo"] = await self._photo(entry.get("id"), headers)
+                out[email] = entry
         return out
+
+    async def _photo(self, user_id: str | None, headers: dict[str, str]) -> str | None:
+        """Their Microsoft 365 photo, small, as an address the card carries
+        itself: Teams can't fetch a Graph photo, which needs a token. None
+        when they have none, it is too big, or it can't be read."""
+        if not user_id:
+            return None
+        try:
+            response = await self._http.get(
+                f"{GRAPH_BASE}/users/{user_id}/photos/64x64/$value", headers=headers
+            )
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200 or not response.content:
+            return None
+        if len(response.content) > PHOTO_BYTES:
+            return None
+        kind = (response.headers.get("content-type") or "image/jpeg").split(";")[0]
+        return f"data:{kind};base64,{base64.b64encode(response.content).decode()}"
 
     async def task_files(self, task: dict[str, Any]) -> TaskFiles:
         """The task's documents, read only: its list attachments, then its
@@ -797,10 +820,6 @@ REMARK_LINES: Final = 12
 #: Files listed per tab at most; the rest are a click away in the folder.
 FILE_ROWS: Final = 6
 
-#: A customer's message up to this long fits three lines; a longer one gets
-#: "See more".
-SHORT_MESSAGE: Final = 160
-
 #: Put on the banner's image addresses. Teams fetches card images through
 #: its own proxy, which keeps what it got — the site's page, for an image not
 #: yet deployed — so a changed or newly deployed image needs a new number.
@@ -809,6 +828,10 @@ CARD_IMAGES_VERSION: Final = "2"
 #: Teams refuses a message over 28 KB; the card keeps under this, leaving
 #: room for the message around it.
 CARD_BYTES: Final = 26_000
+
+#: A person's photo goes in the card itself; a bigger one is left out, to
+#: keep the card under Teams' limit.
+PHOTO_BYTES: Final = 9_000
 
 #: Wide clients get columns, narrow ones (phones, a narrow pane) get rows.
 WIDE: Final = "atLeast:standard"
@@ -854,10 +877,6 @@ def _caption(value: str, **extra: Any) -> dict[str, Any]:
     return _text(value, isSubtle=True, **extra)
 
 
-def _heading(value: str, **extra: Any) -> dict[str, Any]:
-    return _text(value, weight="Bolder", spacing="Medium", **extra)
-
-
 def _icon(name: str, *, size: str = "xSmall", color: str = "Default", filled: bool = True,
           **extra: Any) -> dict[str, Any]:
     return {
@@ -875,147 +894,6 @@ def _with_icon(icon: dict[str, Any], text: dict[str, Any], **extra: Any) -> dict
              "items": [icon]},
             {"type": "Column", "width": "stretch", "verticalContentAlignment": "Center",
              "spacing": "Small", "items": [text]},
-        ],
-    }
-
-
-def _badge(text: str, *, icon: str, style: str) -> dict[str, Any]:
-    return {
-        "type": "Badge", "text": text, "icon": icon, "style": style,
-        "appearance": "Tint", "shape": "Circular", "size": "Large",
-        "fallback": _text(text, weight="Bolder", color=style),
-    }
-
-
-def _persona(person: dict[str, str] | None, name: str | None) -> dict[str, Any]:
-    """A person with their Teams photo (Teams fetches it, and opens their
-    profile card on a click); just the name when they can't be looked up."""
-    plain = _with_icon(_icon("Person", color="Accent"), _text(_v(name), weight="Bolder"))
-    if not person:
-        return plain
-    return {
-        "type": "Component", "name": "graph.microsoft.com/user", "view": "compact",
-        "properties": {
-            "id": person["id"],
-            "displayName": person.get("displayName") or _v(name),
-            "userPrincipalName": person.get("userPrincipalName") or "",
-        },
-        "fallback": plain,
-    }
-
-
-def _countdown(bcd: str | None) -> tuple[str, str] | None:
-    """(what to say, colour) for the bid closing date, as of now."""
-    when = _when(bcd)
-    if when is None:
-        return None
-    days = (when.date() - datetime.now(UTC).date()).days
-    if days < 0:
-        return (f"Closed {-days} day{'s' if days != -1 else ''} ago", "Attention")
-    if days == 0:
-        return ("Closes today", "Attention")
-    return (f"Closes in {days} day{'s' if days != 1 else ''}", "Warning" if days <= 3 else "Good")
-
-
-def _facts(facts: list[tuple[str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
-    """Captioned values: one row of columns on a wide card, caption-and-value
-    lines on a narrow one."""
-    wide = {
-        "type": "ColumnSet", "targetWidth": WIDE, "spacing": "Medium",
-        "columns": [
-            {"type": "Column", "width": "stretch", "items": [_caption(title), *value]}
-            for title, value in facts
-        ],
-    }
-    narrow = {
-        "type": "Container", "targetWidth": NARROW, "spacing": "Medium",
-        "items": [
-            {
-                "type": "ColumnSet", "spacing": "Small",
-                "columns": [
-                    {"type": "Column", "width": 2, "items": [_caption(title)]},
-                    {"type": "Column", "width": 3, "items": value},
-                ],
-            }
-            for title, value in facts
-        ],
-    }
-    return [wide, narrow]
-
-
-def _tracker(task: dict[str, Any], *, at: str = NEGOTIATION, won: bool = False
-             ) -> list[dict[str, Any]]:
-    """Where the tender stands: received → submitted → negotiation → order.
-    A negotiation mail puts it at negotiation, so that step is always lit; an
-    order mail at the order, with negotiation done only if there was one — and
-    a trophy there when the order is won, not changed or cancelled."""
-    submitted = "submit" in (task.get("submission_status") or "").lower()
-    ordered = bool(task.get("order_status"))
-    if at == ORDER:
-        negotiated = (task.get("negotiation") or "").strip().lower() not in ("", "no", "none")
-        middle = "done" if negotiated else "missed"
-        last = ("Order won" if won else "Order received", "won" if won else "now")
-    else:
-        middle, last = ("done" if ordered else "now"), ("Order", "done" if ordered else "next")
-    steps = [
-        (f"{task.get('current_type') or 'Enquiry'} received", "done"),
-        ("Submitted", "done" if submitted else "missed"),
-        ("Negotiation", middle),
-        last,
-    ]
-    looks = {
-        "done": ("CheckmarkCircle", "Good", True),
-        "now": ("Circle", "Accent", True),
-        "won": ("Trophy", "Good", True),
-        "missed": ("DismissCircle", "Default", False),
-        "next": ("Circle", "Default", False),
-    }
-    columns: list[dict[str, Any]] = []
-    for i, (name, state) in enumerate(steps):
-        if i:
-            columns.append(
-                {
-                    "type": "Column", "width": "stretch", "targetWidth": WIDE,
-                    "verticalContentAlignment": "Center",
-                    "items": [_text("────────", wrap=False, horizontalAlignment="Center",
-                                    isSubtle=True)],
-                }
-            )
-        icon, colour, filled = looks[state]
-        columns.append(
-            {
-                "type": "Column", "width": "auto",
-                "items": [
-                    {**_icon(icon, size="Small", color=colour, filled=filled),
-                     "horizontalAlignment": "Center"},
-                    _text(name, size="Small", spacing="Small", horizontalAlignment="Center",
-                          weight="Bolder" if state in ("now", "won") else "Default",
-                          color={"now": "Accent", "won": "Good"}.get(state, "Default"),
-                          isSubtle=state in ("next", "missed")),
-                ],
-            }
-        )
-    return [_heading("Progress"), {"type": "ColumnSet", "spacing": "Small", "columns": columns}]
-
-
-def _toggle(show_more: bool) -> dict[str, Any]:
-    """The "See more ⌄" / "See less ⌃" link for the customer's message; each
-    swaps itself for the other."""
-    return {
-        "type": "ColumnSet",
-        "id": "more" if show_more else "less",
-        "isVisible": show_more,
-        "selectAction": {
-            "type": "Action.ToggleVisibility",
-            "targetElements": ["more", "less", "ask-short", "ask-full"],
-        },
-        "columns": [
-            {"type": "Column", "width": "auto",
-             "items": [_text("See more" if show_more else "See less", color="Accent")]},
-            {"type": "Column", "width": "auto", "spacing": "Small",
-             "verticalContentAlignment": "Center",
-             "items": [_icon("ChevronDown" if show_more else "ChevronUp", color="Accent",
-                             filled=False)]},
         ],
     }
 
@@ -1079,60 +957,563 @@ def _file_grid(files: list[TaskFile], shown: int) -> list[dict[str, Any]]:
     return rows
 
 
-def _tabs(tabs: list[tuple[str, str, str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
-    """A tab strip and its panels. Each tab is a pill — filled when chosen,
-    tinted otherwise. There is one strip per tab, drawn with that tab chosen,
-    so a strip always knows what is showing: a click hides this strip and its
-    panel and shows the clicked tab's. All in the card (ToggleVisibility), so
-    nothing has to answer — and short ids, as Teams caps a card at 28 KB."""
+# ── the card's design ───────────────────────────────────────────────
+#
+# Every card is laid out the same way: a square with the card's key date (the BCD, the day a reply
+# came, the order's date); a top line saying what happened; the title; the
+# person it is for, with their photo, job title and a Chat button; where the
+# tender stands (received → submitted → negotiation → order); then square
+# tabs, and the buttons. No customer's words on the face of a card, and no
+# note from the CEO.
+
+UAE: Final = ZoneInfo("Asia/Dubai")
+
+#: The work types, read from the tender's own words by this code, no model.
+#: A guess, and the card says so: there is nowhere to keep a corrected one.
+SUPPLY, PROJECT, STAFFING = "Supply", "Project", "Staffing"
+_STAFFING_WORDS: Final = re.compile(
+    r"\b(man ?power|staffing|deputation|secondment|outsourc\w*|man[- ]?days?|"
+    r"resources? (?:supply|deployment)|on[- ]?site (?:engineers?|technicians?|staff))\b",
+    re.I,
+)
+_PROJECT_WORDS: Final = re.compile(
+    r"\b(install\w*|commission\w*|implementation|integration|programming|site works?|"
+    r"civil works?|labou?r|turn[- ]?key|design and build|supply and fix\w*|retrofit\w*|"
+    r"migration|amc|annual maintenance|maintenance (?:contract|services?)|"
+    r"service contract|support services?|erection|dismantl\w*|relocat\w*)\b",
+    re.I,
+)
+
+
+def work_type(*texts: str | None) -> str:
+    """Supply (products only), Project (products with work on site, or a
+    service) or Staffing (people), from the tender's words."""
+    text = " ".join(t for t in texts if t)
+    if _STAFFING_WORDS.search(text):
+        return STAFFING
+    if _PROJECT_WORDS.search(text):
+        return PROJECT
+    return SUPPLY
+
+
+#: The mark before the work type on a card's top line.
+_WORK_MARK: Final = {SUPPLY: "▣", PROJECT: "◆", STAFFING: "●"}
+
+
+def _runs(*runs: tuple[str, dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    """Text in parts, each styled its own way ("18 days" and a grey "RFQ to
+    order")."""
+    return {"type": "RichTextBlock", **extra,
+            "inlines": [{"type": "TextRun", "text": text, **style} for text, style in runs]}
+
+
+def _work_cell(work: str) -> list[dict[str, Any]]:
+    """The work type, and that it is a guess: there is nowhere yet to keep a
+    corrected one."""
+    return [_runs((work, {"weight": "Bolder", "color": "Accent"}),
+                  ("  guessed", {"size": "Small", "isSubtle": True}), spacing="None")]
+
+
+def _days(n: int) -> str:
+    return f"{n} day{'s' if n != 1 else ''}"
+
+
+def _key_date(when: datetime | date) -> tuple[date, str]:
+    """The day, and its time in UAE ("14:00"); the weekday instead for a day
+    with no time (the list keeps those at midnight UTC)."""
+    if not isinstance(when, datetime):
+        return when, when.strftime("%a")
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    utc = when.astimezone(UTC)
+    if (utc.hour, utc.minute, utc.second) == (0, 0, 0):
+        return utc.date(), utc.strftime("%a")
+    local = when.astimezone(UAE)
+    return local.date(), local.strftime("%H:%M")
+
+
+def _short(day: date) -> str:
+    return f"{day.day} {day:%b}"
+
+
+#: A tile's container style and text colour. Never red: on its day a BCD is
+#: amber, a cancelled order grey.
+_TILE_LOOKS: Final = {
+    "plain": ("emphasis", "Default"), "soon": ("warning", "Warning"),
+    "reply": ("accent", "Accent"), "won": ("good", "Good"), "stop": ("emphasis", "Default"),
+}
+
+
+def _tile(label: str, big: str, small: str | None, look: str) -> dict[str, Any]:
+    """The square on the left: what its date is (BCD, RECEIVED, ORDERED…),
+    the day, and the time. As wide as its words."""
+    style, colour = _TILE_LOOKS[look]
+    return {
+        "type": "Column", "width": "auto", "style": style, "roundedCorners": True,
+        "verticalContentAlignment": "Center",
+        "items": [
+            _text(label, size="Small", weight="Bolder", color=colour, isSubtle=True,
+                  horizontalAlignment="Center", wrap=False),
+            _text(big, size="Medium", weight="Bolder", color=colour, spacing="None",
+                  horizontalAlignment="Center", wrap=False),
+            *([_text(small, size="Small", color=colour, spacing="None",
+                     horizontalAlignment="Center", wrap=False)] if small else []),
+        ],
+    }
+
+
+#: What the top line says on its right: text, colour, and an icon or None.
+Right = tuple[str, str, str | None]
+
+
+def _bcd(when: datetime | date | None, *, from_mail: bool = True
+         ) -> tuple[dict[str, Any], Right | None]:
+    """The BCD square, and the days left for the top line's right."""
+    if when is None:
+        return _tile("BCD", "Not given", None, "plain"), None
+    day, small = _key_date(when)
+    if not from_mail:
+        return (_tile("BCD", _short(day), "to be set", "soon"),
+                ("BCD not in the mail", "Warning", "Timer"))
+    days = (day - datetime.now(UAE).date()).days
+    if days < 0:
+        return (_tile("BCD", _short(day), small, "plain"),
+                (f"Closed {_days(-days)} ago", "Default", "Timer"))
+    if days == 0:
+        return _tile("BCD", "Today", small, "soon"), ("Closes today", "Warning", "Timer")
+    soon = days <= 3
+    return (_tile("BCD", _short(day), small, "soon" if soon else "plain"),
+            (f"{_days(days)} left", "Warning" if soon else "Default", "Timer"))
+
+
+def _dated(label: str, when: datetime | date | None, look: str) -> dict[str, Any]:
+    """A square for the day something came: RECEIVED, CHANGED, CANCELLED."""
+    if when is None:
+        return _tile(label, "—", None, look)
+    day, small = _key_date(when)
+    return _tile(label, _short(day), small, look)
+
+
+def _day_short(value: str | None) -> str:
+    """An ISO date or time from the list as "21 Oct"."""
+    when = _when(value)
+    return _short(_key_date(when)[0]) if when else _v(value)
+
+
+def _when_text(when: datetime | date | None) -> str:
+    """"1 Dec, 12:00" in UAE time; "1 Dec" for a day with no time."""
+    if when is None:
+        return "—"
+    day, small = _key_date(when)
+    return _short(day) + ("" if len(small) == 3 else f", {small}")
+
+
+def _header(tile: dict[str, Any], *, work: str, event: str, right: Right | None,
+            title: str, sub: str) -> dict[str, Any]:
+    """The tile, then the top line ("◆ PROJECT · NEW TASK", and on its right
+    the days left or the like), the title, and the customer line."""
+    top: list[dict[str, Any]] = [{
+        "type": "Column", "width": "stretch", "verticalContentAlignment": "Center",
+        "items": [_runs(
+            (f"{_WORK_MARK.get(work, '◆')} {work.upper()}",
+             {"size": "Small", "weight": "Bolder", "color": "Accent"}),
+            (f"  ·  {event.upper()}", {"size": "Small", "weight": "Bolder", "isSubtle": True}),
+        )],
+    }]
+    if right:
+        text, colour, icon = right
+        words = _text(text, size="Small", weight="Bolder", color=colour, wrap=False)
+        top.append({"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
+                    "items": [_with_icon(_icon(icon, size="xxSmall", color=colour), words)
+                              if icon else words]})
+    return {
+        "type": "ColumnSet",
+        "columns": [tile, {
+            "type": "Column", "width": "stretch", "spacing": "Medium",
+            "verticalContentAlignment": "Center",
+            "items": [
+                {"type": "ColumnSet", "columns": top},
+                _text(title, size="Medium", weight="Bolder", maxLines=2, spacing="Small"),
+                _caption(sub, size="Small", spacing="None", maxLines=1),
+            ],
+        }],
+    }
+
+
+#: A notice's bar colour (an image in the frontend's teams/ folder), and the
+#: icon and colour it gets instead when there are no images.
+_NOTICE_LOOKS: Final = {
+    "warning": ("amber", "Warning", "Warning"), "good": ("green", "CheckmarkCircle", "Good"),
+    "next": ("purple", "", ""), "changed": ("amber", "", ""), "stop": ("grey", "", ""),
+}
+
+
+def _barred(items: list[dict[str, Any]], look: str) -> dict[str, Any]:
+    """A calm grey box with a thin coloured bar down its left edge."""
+    bar, icon, colour = _NOTICE_LOOKS[look]
+    box: dict[str, Any] = {"type": "Container", "style": "emphasis", "spacing": "Medium",
+                           "items": items}
+    images = get_settings().teams_card_images_url.rstrip("/")
+    if images:
+        box["backgroundImage"] = {"url": f"{images}/bar-{bar}.png?v={CARD_IMAGES_VERSION}",
+                                  "fillMode": "repeatVertically", "horizontalAlignment": "left"}
+    elif icon:
+        box["items"] = [_with_icon(_icon(icon, color=colour),
+                                   {"type": "Container", "items": items})]
+    return box
+
+
+def _notice(text: str, look: str = "warning") -> dict[str, Any]:
+    return _barred([_text(text, size="Small")], look)
+
+
+def _away(holder: str | None, away: str) -> dict[str, Any]:
+    """The task's holder can't take this: said, with why, and that the whole
+    team is mentioned so somebody picks it up. Amber, not red."""
+    who = holder or "The task's holder"
+    return _notice(f"**{who} can't take this: {away}.** The whole team is mentioned so "
+                   "somebody picks it up.")
+
+
+def _chat_url(email: str, about: str | None) -> str:
+    """A Teams chat with the person, a line about the task typed in but not
+    sent: whoever clicks sends it, or not."""
+    query = {"users": email}
+    if about:
+        query["message"] = f"About: {about}"[:200]
+    return "https://teams.microsoft.com/l/chat/0/0?" + urlencode(query, quote_via=quote)
+
+
+#: Colours for an initials avatar, picked by name, as Teams' own.
+_AVATAR_COLOURS: Final = ("#c239b3", "#2f7fd0", "#00a39a", "#8764b8", "#ca5010", "#498205",
+                          "#4f6bed", "#b4009e")
+
+
+@functools.lru_cache(maxsize=128)
+def _initials(name: str) -> str | None:
+    """A stand-in for somebody with no photo: their initials ("JA" for
+    Jasna, "SM" for Sebin Mon) on a colour picked by name, as a small
+    picture the card carries itself."""
+    words = [w for w in name.split() if w[:1].isalpha()]
+    if not words:
+        return None
+    letters = (words[0][:2] if len(words) == 1 else words[0][0] + words[1][0]).upper()
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:  # pragma: no cover - Pillow comes with reportlab
+        return None
+    picture = Image.new("RGB", (64, 64), _AVATAR_COLOURS[sum(map(ord, name)) % 8])
+    ImageDraw.Draw(picture).text((32, 33), letters, fill="white", anchor="mm",
+                                 font=ImageFont.load_default(size=24),
+                                 stroke_width=1, stroke_fill="white")
+    out = io.BytesIO()
+    picture.save(out, "PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+def _profile(label: str, person: dict[str, str] | None, name: str | None,
+             email: str | None, about: str | None) -> dict[str, Any]:
+    """Who it is for: their round photo (or initials), then "ASSIGNED TO"
+    over their name and their job title and department; Chat on the right."""
+    person = person or {}
+    shown = person.get("displayName") or _v(name)
+    job = " · ".join(v for v in (person.get("jobTitle"), person.get("department")) if v)
+    picture = person.get("photo") or _initials(shown)
+    columns: list[dict[str, Any]] = []
+    if picture:
+        columns.append({"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
+                        "items": [{"type": "Image", "url": picture, "style": "Person",
+                                   "width": "32px", "height": "32px", "altText": shown}]})
+    columns.append({
+        "type": "Column", "width": "stretch", "verticalContentAlignment": "Center",
+        "items": [
+            _caption(label.upper(), size="Small", weight="Bolder", maxLines=1),
+            _runs((shown, {"weight": "Bolder"}),
+                  *([(f"  {job}", {"size": "Small", "isSubtle": True})] if job else []),
+                  spacing="None"),
+        ],
+    })
+    if email:
+        columns.append({
+            "type": "Column", "width": "auto", "verticalContentAlignment": "Center",
+            "items": [{"type": "ActionSet", "actions": [{
+                "type": "Action.OpenUrl", "title": "Chat", "url": _chat_url(email, about),
+                "iconUrl": "icon:Chat", "tooltip": f"Chat with {name or 'them'} in Teams",
+            }]}],
+        })
+    return {"type": "Container", "style": "emphasis", "roundedCorners": True,
+            "spacing": "Medium", "items": [{"type": "ColumnSet", "columns": columns}]}
+
+
+#: A progress step's icon, colour and whether it is filled.
+_STEP_LOOKS: Final = {
+    "done": ("CheckmarkCircle", "Good", True), "now": ("RadioButton", "Accent", True),
+    "next": ("Circle", "Default", False), "won": ("Trophy", "Good", True),
+    "skip": ("SubtractCircle", "Default", False), "changed": ("ErrorCircle", "Warning", True),
+    "stop": ("DismissCircle", "Default", True),
+}
+_STEP_STRONG: Final = ("now", "won", "changed", "stop")
+
+
+def _progress(steps: list[tuple[str, str]]) -> dict[str, Any]:
+    """Where the tender stands, in one slim bordered strip: a green tick
+    done, a purple dot now, an empty circle to come, a dash skipped, an
+    amber "!" changed, a grey cross cancelled — and a line between, as long
+    as there is room. A narrow card gets the steps as words."""
+    columns: list[dict[str, Any]] = []
+    for i, (name, state) in enumerate(steps):
+        if i:
+            columns.append(_joint(done=state != "next"))
+        icon, colour, filled = _STEP_LOOKS[state]
+        columns += [
+            {"type": "Column", "width": "auto", "spacing": "Small" if i else "None",
+             "verticalContentAlignment": "Center",
+             "items": [_icon(icon, size="xxSmall", color=colour, filled=filled)]},
+            {"type": "Column", "width": "auto", "spacing": "Small",
+             "verticalContentAlignment": "Center",
+             # Wraps rather than turning into "…" on a narrow card.
+             "items": [_text(name, size="Small",
+                             weight="Bolder" if state in _STEP_STRONG else "Default",
+                             color={"now": "Accent", "won": "Good",
+                                    "changed": "Warning"}.get(state, "Default"),
+                             isSubtle=state in ("next", "skip"))]},
+        ]
+    words = " → ".join(f"**{n}**" if s in _STEP_STRONG else n for n, s in steps)
+    return {"type": "Container", "showBorder": True, "roundedCorners": True,
+            "spacing": "Medium", "items": [
+                {"type": "ColumnSet", "targetWidth": WIDE, "columns": columns},
+                _text(words, size="Small", targetWidth=NARROW),
+            ]}
+
+
+def _joint(*, done: bool) -> dict[str, Any]:
+    """The line between two steps, filling the room between them: green up
+    to where the tender is, grey ahead. A card has no line of its own, so it
+    is a thin image (the frontend's teams/ folder) repeated across; without
+    those images, the line above an empty box, under one as tall."""
+    images = get_settings().teams_card_images_url.rstrip("/")
+    if images:
+        return {
+            "type": "Column", "width": "stretch", "spacing": "Small", "items": [],
+            "backgroundImage": {
+                "url": f"{images}/line-{'done' if done else 'next'}.png?v={CARD_IMAGES_VERSION}",
+                "fillMode": "repeatHorizontally", "verticalAlignment": "center",
+            },
+        }
+    return {
+        "type": "Column", "width": "stretch", "spacing": "Small",
+        "verticalContentAlignment": "Center",
+        "items": [
+            {"type": "Container", "minHeight": "8px", "items": []},
+            {"type": "Container", "minHeight": "8px", "separator": True, "spacing": "None",
+             "items": []},
+        ],
+    }
+
+
+def _fresh(stage: str, *, verb: str = "received", was: str | None = None
+           ) -> list[tuple[str, str]]:
+    """A task just made: received now, the rest to come — after the earlier
+    stage's, on a stage change."""
+    return [*([(was, "done")] if was else []), (f"{stage} {verb}", "now"),
+            ("Submitted", "next"), ("Negotiation", "next"), ("Order", "next")]
+
+
+def _stages(task: dict[str, Any], *, at: str) -> list[tuple[str, str]]:
+    """Where a task on the list stands, for a card about it: a negotiation
+    ("reply"), its tender mailed again ("existing"), or an order ("won",
+    "changed", "stop"). With no task, what isn't known is left to come."""
+    received = f"{task.get('current_type') or 'Enquiry'} received"
+    submitted = "submit" in (task.get("submission_status") or "").lower()
+    negotiated = (task.get("negotiation") or "").strip().lower() not in ("", "no", "none")
+    ordered = bool(task.get("order_status"))
+    missed = "skip" if task else "next"
+    if at == "reply":
+        return [(received, "done"), ("Submitted", "done" if submitted else missed),
+                ("Negotiation", "now"), ("Order", "done" if ordered else "next")]
+    if at == "existing":
+        reached = 3 if ordered else 2 if negotiated else 1 if submitted else 0
+        names = [received, "Submitted", "Negotiation", "Order"]
+        return [(n, "done" if i < reached or (ordered and i == 3) else
+                 "now" if i == reached else "next") for i, n in enumerate(names)]
+    last = {"won": ("Order won", "won"), "changed": ("Order changed", "changed"),
+            "stop": ("Order cancelled", "stop")}[at]
+    return [(received, "done"), ("Submitted", "done" if submitted else missed),
+            ("Negotiation", "done" if negotiated else missed), last]
+
+
+def _next_step(text: str, look: str = "next") -> dict[str, Any]:
+    """What to do next, in a calm grey box with a bar: purple, amber for a
+    changed order, grey for a cancelled one."""
+    return _barred([_text("NEXT", size="Small", weight="Bolder", isSubtle=True),
+                    _text(text, size="Small", spacing="None")], look)
+
+
+Cell = tuple[str, Any] | tuple[str, Any, bool]
+
+
+def _grid(cells: list[Cell]) -> dict[str, Any]:
+    """Captioned values in a bordered grid, three to a row with lines
+    between; a wide cell has its row to itself."""
+    rows: list[tuple[list[tuple[str, Any]], bool]] = []
+    row: list[tuple[str, Any]] = []
+    for title, value, *wide in cells:
+        if wide and wide[0]:
+            if row:
+                rows.append((row, False))
+                row = []
+            rows.append(([(title, value)], True))
+            continue
+        row.append((title, value))
+        if len(row) == 3:
+            rows.append((row, False))
+            row = []
+    if row:
+        rows.append((row, False))
+    items = []
+    for r, (cols, wide) in enumerate(rows):
+        columns = [
+            {"type": "Column", "width": "stretch", "separator": c > 0,
+             "items": [_caption(title, size="Small"),
+                       *(value if isinstance(value, list)
+                         else [_text(_v(value), spacing="None")])]}
+            for c, (title, value) in enumerate(cols)
+        ]
+        if not wide:
+            columns += [{"type": "Column", "width": "stretch", "separator": True, "items": []}
+                        for _ in range(3 - len(cols))]
+        items.append({"type": "ColumnSet", "separator": r > 0,
+                      "spacing": "Small" if r else "None", "columns": columns})
+    return {"type": "Container", "showBorder": True, "spacing": "Small", "items": items}
+
+
+def _with_open(text: str, url: str | None) -> list[dict[str, Any]]:
+    """A grid value with an Open button beside it."""
+    if not url:
+        return [_text(text, spacing="None")]
+    return [{"type": "ColumnSet", "spacing": "None", "columns": [
+        {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
+         "items": [_text(text)]},
+        {"type": "Column", "width": "auto", "spacing": "Small",
+         "verticalContentAlignment": "Center",
+         "items": [{"type": "ActionSet", "actions": [_link("Open", url, "Open")]}]},
+    ]}]
+
+
+def _mail_files(names: list[str]) -> list[dict[str, Any]]:
+    """The mail's attachments, by name: the card has no link to them."""
+    return [
+        _with_icon(_icon(_FILE_ICONS.get(n.rpartition(".")[2].lower(), "Document"),
+                         color="Accent", filled=False), _text(n), spacing="Small")
+        for n in names[:15]
+    ]
+
+
+def _files_tab(files: TaskFiles, mail_names: list[str], shown: int
+               ) -> tuple[str, str, list[dict[str, Any]]] | None:
+    """One Files tab: the task's own (attached, then its folder), then the
+    mail's; None when there are none at all."""
+    count = len(files.files) + len(mail_names)
+    panel: list[dict[str, Any]] = []
+    if files.files:
+        attached = sum(f.where == ATTACHED for f in files.files)
+        where = " · ".join(filter(None, [
+            f"{attached} attached to the task" if attached else None,
+            f"{len(files.files) - attached} in the task folder"
+            if len(files.files) > attached else None,
+        ]))
+        panel += [_caption(where, size="Small"), *_file_grid(files.files, shown)]
+    elif files.attachments_hidden:
+        panel.append(_caption("The task has attachments — open the task to see them.",
+                              size="Small"))
+    if mail_names:
+        panel += [_caption(f"{len(mail_names)} from the mail", size="Small",
+                           spacing="Medium" if panel else "Default"),
+                  *_mail_files(mail_names)]
+    if not panel:
+        return None
+    return ("files", f"Files ({count})" if count else "Files", panel)
+
+
+def _tabs(tabs: list[tuple[str, str, list[dict[str, Any]]]], opened: int = 0
+          ) -> list[dict[str, Any]]:
+    """A strip of square tabs side by side, a line between each, the chosen
+    one bold with a purple bar under it; and their panels. There is one strip
+    per tab, drawn with that tab chosen, so a strip always knows what is
+    showing: a click hides this strip and its panel and shows the clicked
+    tab's. All in the card (ToggleVisibility), so nothing has to answer — and
+    short ids, as Teams caps a card at 28 KB."""
+    images = get_settings().teams_card_images_url.rstrip("/")
     out: list[dict[str, Any]] = []
     for a, _ in enumerate(tabs):
         columns = []
-        for k, (_, title, icon, _) in enumerate(tabs):
+        for k, (_, title, _) in enumerate(tabs):
             chosen = k == a
             column: dict[str, Any] = {
-                "type": "Column", "width": "auto", "spacing": "Small",
-                "items": [{
-                    "type": "Badge", "text": title, "icon": icon, "size": "Large",
-                    "shape": "Rounded",
-                    "style": "Accent" if chosen else "Default",
-                    "appearance": "Filled" if chosen else "Tint",
-                    "fallback": {"type": "TextBlock", "text": title,
-                                 "color": "Accent" if chosen else "Default"},
-                }],
+                "type": "Column", "width": "stretch", "separator": k > 0, "spacing": "None",
+                "verticalContentAlignment": "Center",
+                "items": [_text(title, size="Small", weight="Bolder", maxLines=1,
+                                horizontalAlignment="Center", isSubtle=not chosen)],
             }
+            if images:
+                column["style"] = "default" if chosen else "emphasis"
+                if chosen:
+                    column["backgroundImage"] = {
+                        "url": f"{images}/tab-on.png?v={CARD_IMAGES_VERSION}",
+                        "fillMode": "repeatHorizontally", "verticalAlignment": "bottom",
+                    }
+            else:
+                column["items"].append(_text("━━━━━━" if chosen else "\u00a0", size="Small",
+                                             wrap=False, color="Accent", spacing="None",
+                                             horizontalAlignment="Center"))
             if not chosen:
                 column["selectAction"] = {
                     "type": "Action.ToggleVisibility",
                     "targetElements": [f"s{a}", f"p{a}", f"s{k}", f"p{k}"],
                 }
             columns.append(column)
-        out.append({"type": "ColumnSet", "id": f"s{a}", "isVisible": a == 0,
-                    "separator": True, "spacing": "Medium", "columns": columns})
-    for k, (_, _, _, panel) in enumerate(tabs):
-        out.append({"type": "Container", "id": f"p{k}", "isVisible": k == 0,
+        strip: dict[str, Any] = {"type": "Container", "id": f"s{a}", "isVisible": a == opened,
+                                 "spacing": "Medium",
+                                 "items": [{"type": "ColumnSet", "columns": columns}]}
+        if not images:
+            strip["style"] = "emphasis"
+        out.append(strip)
+    for k, (_, _, panel) in enumerate(tabs):
+        out.append({"type": "Container", "id": f"p{k}", "isVisible": k == opened,
                     "spacing": "Small", "items": panel})
     return out
 
 
-def _away_notice(holder: str | None, away: str) -> dict[str, Any]:
-    """The task's holder can't take this: said on the card, with why, and that
-    the whole team is mentioned so somebody picks it up."""
-    who = holder or "The task's holder"
-    return {
-        "type": "Container", "style": "attention", "spacing": "Medium",
-        "items": [
-            _with_icon(
-                _icon("Warning", color="Attention"),
-                _text(f"{who} can't take this: {away}.", weight="Bolder"),
-            ),
-            _caption(
-                f"{who} worked on this tender (details below). The whole team is "
-                "mentioned so somebody picks it up.",
-                size="Small",
-            ),
-        ],
+def _link(title: str, url: str, icon: str, *, main: bool = False) -> dict[str, Any]:
+    action = {"type": "Action.OpenUrl", "title": title, "url": url, "iconUrl": f"icon:{icon}"}
+    if main:
+        action["style"] = "positive"
+    return action
+
+
+def create_quote_url(item_id: str) -> str:
+    """Quote requests, with "Create a quote with the agent" open on this
+    task. Production's address: a card reaches people whichever server sent
+    it."""
+    return (f"{get_settings().followup_link_url.rstrip('/')}/quote-requests"
+            f"?create={quote(str(item_id))}")
+
+
+def _designed(*, top: list[dict[str, Any]], inner: list[dict[str, Any]], ai: bool,
+              actions: list[dict[str, Any]]) -> dict[str, Any]:
+    """The card: the TESTING note and a won order's banner on top, then the
+    rest, the footer, the buttons."""
+    card: dict[str, Any] = {
+        "type": "AdaptiveCard",
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "version": "1.5",
+        "msteams": {"width": "Full"},
+        "body": [*top, {"type": "Container", "spacing": "Medium", "items": inner},
+                 *_footer(ai=ai)],
     }
+    if actions:
+        card["actions"] = actions
+    return card
 
 
 def negotiation_card(
@@ -1164,204 +1545,104 @@ def _negotiation_card(
     existing: bool = False,
     away: str | None = None,
 ) -> dict[str, Any]:
-    """The Teams post for a negotiation. On top the customer, a badge, and the
-    facts that matter (who has it, quote, status, BCD); then how far the
-    tender has come; the customer's message; then tabs — the task's
-    attachments, its Proposal Team Channel folder, its details, its remarks."""
+    """The Teams post for a negotiation: the day the reply came, the task
+    and its owner, where the tender stands; then tabs — the task, its files,
+    its remarks, and the customer's message (the only place their words are).
+
+    ``existing``: a new-tender mail whose tender is already on the list — no
+    task is made; the card says so, with the BCD in the square."""
     task = mail.task or {}
     files = files or TaskFiles()
     people = people or {}
-    note, ask, amounts = ask_of(mail.body)
+    _, ask, amounts = ask_of(mail.body)
     refs = " · ".join(mail.reference_numbers) or "no reference"
     customer = _v(mail.customer or task.get("customer"))
+    title = _v(task.get("title") or mail.title or mail.subject)
+    work = work_type(task.get("title"), mail.title, mail.subject)
+    bcd = _when(task.get("bid_closing_date"))
     if existing:
-        stage = (mail.stage or "").upper() or "Tender"
-        kind_line = f"{stage} came again · {refs}"
-        badge = _badge("Already on the list", icon="History", style="Warning")
+        tile, right = _bcd(bcd)
+        event = "Already on the list"
     else:
-        kind_line = f"Negotiation · {refs}"
-        badge = _badge("Negotiation", icon="ArrowSwap", style="Accent")
+        tile = _dated("RECEIVED", mail.received_at, "reply")
+        right = (f"Quote {task['quote_no']}", "Default", None) if task.get("quote_no") else None
+        event = "Negotiation"
 
-    body: list[dict[str, Any]] = [
-        *_testing_note("Posted to the test channel only; nothing is written anywhere."),
-        {
-            "type": "ColumnSet",
-            "columns": [
-                {
-                    "type": "Column", "width": "stretch",
-                    "items": [
-                        _text(customer, size="Large", weight="Bolder"),
-                        _caption(kind_line, spacing="None"),
-                    ],
-                },
-                {
-                    "type": "Column", "width": "auto", "targetWidth": WIDE,
-                    "items": [badge],
-                },
-            ],
-        },
-        {**badge, "targetWidth": NARROW},
+    inner: list[dict[str, Any]] = [
+        _header(tile, work=work, event=event, right=right, title=title, sub=f"{customer} · {refs}"),
     ]
     if existing:
-        body.append({
-            "type": "Container", "style": "good", "spacing": "Medium",
-            "items": [
-                _with_icon(
-                    _icon("CheckmarkCircle", color="Good"),
-                    _text("Existing match found: this tender is already on the Proposals "
-                          "list. No new task was created.", weight="Bolder"),
-                ),
-                _caption(f"Matched by {mail.match_reason or 'reference'}.", size="Small"),
-            ],
-        })
+        inner.append(_notice(
+            "**This tender is already on the Proposals list.** No new task was made. "
+            f"Matched by {mail.match_reason or 'reference'}.", "good",
+        ))
+    if not task:
+        inner.append(_notice(
+            "**No task found on the Proposals list for this "
+            + ("tender" if existing else "negotiation")
+            + ".** Please check which task it belongs to."
+        ))
+    else:
+        if away:
+            inner.append(_away(task.get("assignee"), away))
+        inner.append(_profile(
+            "Task owner", people.get((task.get("assignee_email") or "").lower()),
+            task.get("assignee"), task.get("assignee_email"), title,
+        ))
+    inner.append(_progress(_stages(task, at="existing" if existing else "reply")))
 
+    tabs: list[tuple[str, str, list[dict[str, Any]]]] = []
     if task:
-        submitted = "submit" in (task.get("submission_status") or "").lower()
         status = _v(task.get("status"))
         if task.get("submission_status"):
             status += f" · {task['submission_status']}"
-        countdown = _countdown(task.get("bid_closing_date"))
-        bcd = (
-            [_text(countdown[0], weight="Bolder", color=countdown[1], spacing="None"),
-             _text(_day(task.get("bid_closing_date")), size="Small", isSubtle=True,
-                   spacing="None")]
-            if countdown else [_text("—", weight="Bolder", spacing="None")]
-        )
-        body += _facts([
-            ("Assigned to", [_persona(people.get((task.get("assignee_email") or "").lower()),
-                                      task.get("assignee"))]),
-            ("Quote", [_text(_v(task.get("quote_no")), weight="Bolder", spacing="None")]),
-            ("Status", [_with_icon(
-                _icon("CheckmarkCircle" if submitted else "Clock",
-                      color="Good" if submitted else "Warning"),
-                _text(status, weight="Bolder", color="Good" if submitted else "Default"),
-                spacing="None",
-            )]),
-            ("BCD", bcd),
-        ])
-        if away:
-            body.append(_away_notice(task.get("assignee"), away))
-        body += [{"type": "Container", "separator": True, "spacing": "Medium",
-                  "items": _tracker(task)}]
-    else:
-        body.append(
-            {
-                "type": "Container", "style": "attention", "spacing": "Medium",
-                "items": [_with_icon(
-                    _icon("Warning", color="Attention"),
-                    _text("No task found on the Proposals list for this "
-                          + ("tender" if existing else "negotiation")
-                          + " — please check which task it belongs to.", weight="Bolder"),
-                )],
-            }
-        )
-
-    when = mail.received_at.strftime("%d %b, %H:%M") if mail.received_at else ""
-    body.append(
-        {
-            "type": "ColumnSet", "separator": True, "spacing": "Medium",
-            "columns": [
-                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                 "items": [_icon("Mail", size="Medium", color="Accent")]},
-                {
-                    "type": "Column", "width": "stretch", "spacing": "Small",
-                    "items": [
-                        _text(customer, weight="Bolder"),
-                        _caption(f"{'Tender mail' if existing else 'Customer message'} · "
-                                 f"{when} UTC", size="Small", spacing="None"),
-                    ],
-                },
-                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                 "items": [_toggle(True), _toggle(False)]},
-            ],
-        }
-    )
-    if existing:
-        # An Ariba invitation's body is boilerplate; the tender is its title.
-        ask, amounts = None, []
-        message = _v(mail.title or mail.subject)
-    else:
-        message = f"“{ask}”" if ask else "The mail had no message text."
-    body += [
-        _text(message, id="ask-short", maxLines=3, isSubtle=not ask),
-        _text(message, id="ask-full", isVisible=False, isSubtle=not ask),
-    ]
-    if amounts:
-        body.append(_with_icon(_icon("Money", color="Good"),
-                               _text("  ·  ".join(amounts), weight="Bolder")))
-    if note:
-        body.append(
-            {
-                "type": "Container", "style": "warning", "spacing": "Medium",
-                "items": [_text("Note from the CEO", weight="Bolder", size="Small"),
-                          _text(note, spacing="Small")],
-            }
-        )
-
-    tabs: list[tuple[str, str, str, list[dict[str, Any]]]] = []
-    if task:
-        attached = [f for f in files.files if f.where == ATTACHED]
-        in_folder = [f for f in files.files if f.where != ATTACHED]
-        if attached:
-            panel = _file_grid(attached, shown)
-        elif files.attachments_hidden:
-            panel = [_with_icon(
-                _icon("Info", color="Warning", filled=False),
-                _caption("The task has attachments, but they can't be listed here yet — "
-                         "open the task to see them."),
-            )]
-        else:
-            panel = [_caption("No attachments on the task.")]
-        title = f"Attachments ({len(attached)})" if attached else "Attachments"
-        tabs.append(("att", title, "Attach", panel))
-
-        if in_folder:
-            panel = _file_grid(in_folder, shown)
-        elif files.folder_url:
-            panel = [_caption("The task's folder is empty.")]
-        else:
-            panel = [_caption("No folder for this task in Proposal Team Channel yet.")]
-        title = f"Task folder ({len(in_folder)})" if in_folder else "Task folder"
-        tabs.append(("folder", title, "Folder", panel))
-
-        tabs.append(("details", "Details", "Info", [{
-            "type": "FactSet",
-            "facts": [
-                {"title": "Task", "value": _v(task.get("title"))},
-                {"title": "Stage", "value": _v(task.get("current_type"))},
-                {"title": "Negotiation so far", "value": _v(task.get("negotiation"))},
-                {"title": "Order status", "value": _v(task.get("order_status"))},
-                {"title": "Created", "value": _day(task.get("created_at"))},
-            ],
-        }]))
+        listed = ("Proposals list",
+                  _with_open(f"#{task.get('item_id') or '—'}", task.get("url")))
+        tabs.append(("task", "Task", [_grid([
+            ("Status", status), ("Stage", task.get("current_type")),
+            ("Work type", _work_cell(work)),
+            ("Created", _day_short(task.get("created_at"))), ("Quote no.", task.get("quote_no")),
+            listed,
+            *([("Negotiation so far", task["negotiation"], True)]
+              if task.get("negotiation") else []),
+            *([("Order status", task["order_status"], True)] if task.get("order_status") else []),
+        ] if existing else [
+            ("Status", status), ("Quote no.", task.get("quote_no")),
+            ("Work type", _work_cell(work)),
+            ("BCD", _when_text(bcd)), ("Created", _day_short(task.get("created_at"))), listed,
+            ("Negotiation so far", task.get("negotiation"), True),
+            *([("Order status", task["order_status"], True)] if task.get("order_status") else []),
+        ])]))
+        if tab := _files_tab(files, [] if existing else mail.attachment_names or [], shown):
+            tabs.append(tab)
     remarks = [line.strip() for line in (task.get("remarks") or "").splitlines() if line.strip()]
     if remarks:
-        shown = remarks[-REMARK_LINES:]
-        panel = [_text(f"• {line}", spacing="Small") for line in shown]
-        if len(remarks) > len(shown):
+        lines = remarks[-REMARK_LINES:]
+        panel = [_text(f"• {line}", spacing="Small") for line in lines]
+        if len(remarks) > len(lines):
             panel.insert(0, _caption("Earlier remarks are on the task.", size="Small"))
-        tabs.append(("remarks", f"Remarks ({len(remarks)})", "Note", panel))
+        tabs.append(("remarks", f"Remarks ({len(remarks)})", panel))
+    if not existing:
+        when = _when_text(mail.received_at)
+        panel = [
+            _text(f"“{ask}”" if ask else "The mail had no message text.", isSubtle=not ask),
+            *([_with_icon(_icon("Money", color="Good"),
+                          _text("  ·  ".join(amounts), weight="Bolder"))] if amounts else []),
+            _caption(f"{customer} · {when} UAE", size="Small"),
+        ]
+        tabs.append(("message", "Message", panel))
     if tabs:
-        body += _tabs(tabs)
+        inner += _tabs(tabs)
 
-    body += _footer(ai=_ai_helped(mail))
-    card: dict[str, Any] = {
-        "type": "AdaptiveCard",
-        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-        "version": "1.5",
-        "msteams": {"width": "Full"},
-        "body": body,
-    }
-    links = []
+    actions = []
     if task.get("url"):
-        links.append({"type": "Action.OpenUrl", "title": "Open task", "url": task["url"],
-                      "iconUrl": "icon:Open"})
+        actions.append(_link("Open task", task["url"], "Open", main=True))
     if files.folder_url:
-        links.append({"type": "Action.OpenUrl", "title": "Open folder",
-                      "url": files.folder_url, "iconUrl": "icon:Folder"})
-    if links:
-        card["actions"] = links
-    return card
+        actions.append(_link("Folder", files.folder_url, "Folder"))
+    return _designed(
+        top=_testing_note("Posted to the test channel only; nothing is written anywhere."),
+        inner=inner, ai=_ai_helped(mail), actions=actions,
+    )
 
 
 # ── what a new-tender post says ─────────────────────────────────────
@@ -1389,10 +1670,11 @@ def _new_tender_card(
     people: dict[str, dict[str, str]] | None,
     shown: int,
 ) -> dict[str, Any]:
-    """The Teams post for a new tender: the tender, who it went to and why,
-    then tabs — the task as it would go on the list, the team's standing (or,
-    on a stage change, the earlier task and its files), the mail's own
-    attachments."""
+    """The Teams post for a new tender: its BCD, who it went to, where it
+    stands (just received); then tabs — the task as it went on the list, the
+    mail's files, and the team's standing (or, on a stage change, the earlier
+    task and its files). Why it went to that person is not said: the card
+    for a task added by hand says that one."""
     files = files or TaskFiles()
     people = people or {}
     earlier = mail.task or {}
@@ -1402,192 +1684,88 @@ def _new_tender_card(
     customer = _v(mail.customer or task.end_user)
     refs = " · ".join([*mail.reference_numbers, *([mail.ariba_doc] if mail.ariba_doc else [])])
     stage = (mail.stage or "").upper() or "Tender"
-    badge = (
-        _badge(f"{(task.previous_stage or '?').upper()} → {stage}", icon="ArrowUp",
-               style="Warning")
-        if staged and not found else
-        _badge("New task · match found", icon="AddCircle", style="Good")
-        if found else _badge("New task", icon="AddCircle", style="Good")
-    )
+    was = (task.previous_stage or "?").upper()
+    title = _v(mail.title or task.title)
+    work = work_type(mail.title, task.title, mail.subject)
+    event = (f"{was} → {stage}" if staged and not found else
+             "New task · match found" if found else "New task")
+    tile, right = _bcd(task.bcd, from_mail=mail.closing_at is not None)
 
-    body: list[dict[str, Any]] = [
-        *_testing_note(
+    inner: list[dict[str, Any]] = [
+        _header(tile, work=work, event=event, right=right, title=title,
+                sub=f"{customer} · {refs or 'no reference'}"),
+    ]
+    if task.action == "unsure":
+        closest = assign.closest_task(mail)
+        inner.append(_notice(
+            f"**Match unsure.** Check this is not {closest or 'an earlier task'}."
+        ))
+    inner += [
+        _profile("Assigned to", people.get((task.assigned_to_email or "").lower()),
+                 task.assigned_to_name, task.assigned_to_email, title),
+        _progress(_fresh(stage, was=was if staged and not found else None)),
+    ]
+
+    listed = (f"#{task.list_item_id}" + ("" if _in_real_list(task) else " (Test list)")
+              if task.list_item_id else "Kept in the app only")
+    tabs: list[tuple[str, str, list[dict[str, Any]]]] = [("task", "Task", [_grid([
+        ("Status", task.status),
+        ("Stage", f"{task.current_type or stage}" + (f" (was {was})" if staged and not found
+                                                    else "")),
+        ("Work type", _work_cell(work)),
+        ("End user", task.end_user),
+        ("Start", task.start_date and _short(_key_date(task.start_date)[0])),
+        ("Proposals list", _with_open(listed, task.list_item_url)),
+        *([("Previous owner", task.previous_owner)] if task.previous_owner else []),
+        ("Remarks", task.remarks, True),
+    ])])]
+    if tab := _files_tab(TaskFiles(), mail.attachment_names or [], shown):
+        tabs.append(tab)
+    if staged:
+        status = _v(earlier.get("status"))
+        if earlier.get("submission_status"):
+            status += f" · {earlier['submission_status']}"
+        panel: list[dict[str, Any]] = [_grid([
+            ("Quote no.", earlier.get("quote_no")),
+            ("Status", [_text(status, spacing="None",
+                              color="Good" if "submit" in status.lower() else "Default")]),
+            ("Created", _day_short(earlier.get("created_at"))),
+            ("Task", task.previous_title, True),
+            ("Owner", earlier.get("assignee")),
+            ("Stage", was),
+        ])]
+        if files.files:
+            panel += [_caption(f"Its files ({len(files.files)})", size="Small",
+                               spacing="Medium"), *_file_grid(files.files, shown)]
+        elif files.attachments_hidden:
+            panel.append(_caption("It has attachments — open the task to see them.",
+                                  size="Small"))
+        tabs.append(("earlier", "Earlier task", panel))
+    elif task.standing:
+        tabs.append(("standing", "Presale standing",
+                     [_standing_row(person) for person in task.standing]))
+    # A stage change opens on the earlier task: what was done on it matters most.
+    inner += _tabs(tabs, opened=len(tabs) - 1 if staged and not found else 0)
+
+    actions = []
+    if task.list_item_id and _in_real_list(task):
+        actions.append(_link("Create quote with agent", create_quote_url(task.list_item_id),
+                             "Sparkle", main=True))
+    if task.list_item_url:
+        actions.append(_link("Open task" if _in_real_list(task) else "Open in Proposals Test",
+                             task.list_item_url, "Open", main=not actions))
+    if staged and earlier.get("url"):
+        actions.append(_link("Earlier task", earlier["url"], "History"))
+    return _designed(
+        top=_testing_note(
             "Posted to the test channel. The task is created in the real Proposals list."
             if _in_real_list(task) else
             "The task is created in the Proposals Test list (Test site), not the real list."
             if task.list_item_id else
             "The task is kept in the app only, not written to any list."
         ),
-        {
-            "type": "ColumnSet", "spacing": "Small",
-            "columns": [
-                {
-                    "type": "Column", "width": "stretch",
-                    "items": [
-                        _text(_v(mail.title or task.title), size="Large", weight="Bolder"),
-                        _caption(f"{customer} · {refs or 'no reference'}", spacing="None"),
-                    ],
-                },
-                {"type": "Column", "width": "auto", "targetWidth": WIDE, "items": [badge]},
-            ],
-        },
-        {**badge, "targetWidth": NARROW},
-    ]
-
-    countdown = _countdown(task.bcd.isoformat() if task.bcd else None)
-    bcd = (
-        [_text(countdown[0], weight="Bolder", color=countdown[1], spacing="None"),
-         _caption(
-             task.bcd.strftime("%d %b %Y") if mail.closing_at
-             else "Not in the mail — set to today, to be corrected",
-             size="Small", spacing="None",
-         )]
-        if countdown and task.bcd else [_text("Not given", isSubtle=True, spacing="None")]
+        inner=inner, ai=_ai_helped(mail), actions=actions,
     )
-    why = "Had the matched task" if found else (
-        f"Had the {(task.previous_stage or 'earlier stage').upper()}"
-    ) if staged else (
-        "Priority 1 in Presale"
-    )
-    if task.previous_owner:
-        # The earlier holder couldn't take it: picked by the rotation instead.
-        why = "Priority 1 in Presale"
-    why_items = [_with_icon(
-        _icon("History" if staged and not task.previous_owner else "Trophy", color="Accent"),
-        _text(why, weight="Bolder"), spacing="None",
-    )]
-    if task.previous_owner:
-        why_items.append(_caption(
-            f"{task.previous_owner} worked on {task.previous_title or 'the earlier task'} "
-            f"({(task.previous_stage or 'earlier stage').upper()}) but can't take it",
-            size="Small", spacing="None",
-        ))
-    if task.action == "unsure":
-        closest = assign.closest_task(mail)
-        why_items.append(_caption(
-            "Match unsure — check it is not " + (closest or "an earlier task"),
-            size="Small", spacing="None",
-        ))
-    body += _facts([
-        ("Assigned to", [_persona(people.get((task.assigned_to_email or "").lower()),
-                                  task.assigned_to_name)]),
-        ("Why", why_items),
-        ("Type", [_text(_v(task.current_type or stage), weight="Bolder", spacing="None")]),
-        ("BCD", bcd),
-    ])
-
-    note, ask, _ = ask_of(mail.body)
-    when = mail.received_at.strftime("%d %b, %H:%M") if mail.received_at else ""
-    kind = {"invitation": "Invitation", "release": "Tender release"}.get(mail.kind or "", "Mail")
-    body.append(
-        {
-            "type": "ColumnSet", "separator": True, "spacing": "Medium",
-            "columns": [
-                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                 "items": [_icon("Mail", size="Medium", color="Accent")]},
-                {
-                    "type": "Column", "width": "stretch", "spacing": "Small",
-                    "items": [
-                        _text(customer, weight="Bolder"),
-                        _caption(f"{kind} · {when} UTC", size="Small", spacing="None"),
-                    ],
-                },
-                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                 "items": [_toggle(True), _toggle(False)]},
-            ],
-        }
-    )
-    message = ask or (mail.subject or "")
-    body += [
-        _text(message, id="ask-short", maxLines=3),
-        _text(message, id="ask-full", isVisible=False),
-    ]
-    if note:
-        body.append(
-            {
-                "type": "Container", "style": "warning", "spacing": "Medium",
-                "items": [_text("Note from the CEO", weight="Bolder", size="Small"),
-                          _text(note, spacing="Small")],
-            }
-        )
-
-    tabs: list[tuple[str, str, str, list[dict[str, Any]]]] = []
-    tabs.append(("task", "Task", "TaskListLtr", [
-        _caption(
-            f"Created in the {_list_name(task)} list (item {task.list_item_id}):"
-            if task.list_item_id else "As it would be created on the Proposals list:",
-            size="Small",
-        ),
-        {
-            "type": "FactSet", "spacing": "Small",
-            "facts": [
-                {"title": "Title", "value": task.title},
-                {"title": "Assigned To", "value": _v(task.assigned_to_name)},
-                {"title": "Status", "value": _v(task.status)},
-                {"title": "CurrentType", "value": _v(task.current_type)},
-                {"title": "End User", "value": _v(task.end_user)},
-                {"title": "Start Date", "value": _v(task.start_date and
-                                                    task.start_date.strftime("%d %b %Y"))},
-                {"title": "BCD UAE Time", "value": _v(task.bcd and task.bcd.astimezone(
-                    ZoneInfo("Asia/Dubai")).strftime("%d %b %Y %H:%M"))},
-                *([{"title": "Previous Owner", "value": task.previous_owner}]
-                  if task.previous_owner else []),
-                {"title": "Remarks", "value": _v(task.remarks)},
-            ],
-        },
-    ]))
-
-    if staged:
-        facts = [
-            {"title": "Task", "value": _v(task.previous_title)},
-            {"title": "Assigned to", "value": _v(earlier.get("assignee"))},
-            {"title": "Status", "value": _v(earlier.get("status"))
-             + (f" · {earlier['submission_status']}" if earlier.get("submission_status") else "")},
-            {"title": "Stage", "value": _v((task.previous_stage or "").upper())},
-            {"title": "Quote no.", "value": _v(earlier.get("quote_no"))},
-            {"title": "Created", "value": _day(earlier.get("created_at"))},
-        ]
-        panel: list[dict[str, Any]] = [
-            _text(task.assign_reason, isSubtle=True),
-            {"type": "FactSet", "spacing": "Small", "facts": facts},
-        ]
-        if files.files:
-            panel += [_heading(f"Its files ({len(files.files)})"), *_file_grid(files.files, shown)]
-        elif files.attachments_hidden:
-            panel.append(_caption("It has attachments — open the task to see them.",
-                                  size="Small"))
-        tabs.append(("earlier", "Earlier task", "History", panel))
-    else:
-        rows: list[dict[str, Any]] = [_text(task.assign_reason, isSubtle=True)]
-        rows += [_standing_row(person) for person in task.standing]
-        tabs.append(("standing", "Presale standing", "People", rows))
-
-    if mail.attachment_names:
-        tabs.append(("mail-files", f"Mail attachments ({len(mail.attachment_names)})", "Attach", [
-            _with_icon(_icon(_FILE_ICONS.get(n.rpartition(".")[2].lower(), "Document"),
-                             color="Accent", filled=False), _text(n), spacing="Small")
-            for n in mail.attachment_names[:15]
-        ]))
-    body += _tabs(tabs)
-
-    body += _footer(ai=_ai_helped(mail))
-    card: dict[str, Any] = {
-        "type": "AdaptiveCard",
-        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-        "version": "1.5",
-        "msteams": {"width": "Full"},
-        "body": body,
-    }
-    links = []
-    if task.list_item_url:
-        links.append({"type": "Action.OpenUrl", "title": f"Open in {_list_name(task)}",
-                      "url": task.list_item_url, "iconUrl": "icon:Open"})
-    if staged and earlier.get("url"):
-        links.append({"type": "Action.OpenUrl", "title": "Open earlier task",
-                      "url": earlier["url"], "iconUrl": "icon:History"})
-    if links:
-        card["actions"] = links
-    return card
 
 
 # ── what an order post says ─────────────────────────────────────────
@@ -1639,27 +1817,18 @@ def _won_in(task: dict[str, Any], order: Order, mail: WatchedMail) -> str | None
     return "Same day" if days == 0 else f"{days} day{'s' if days != 1 else ''}"
 
 
-def _congrats(name: str | None, customer: str, value: str, details: str) -> dict[str, Any]:
-    """The top of a won order's card: congratulations to whoever's task it
-    was and the order's value, between two animated party poppers (a client
-    that won't animate shows them still); the right one is left out on a
-    narrow card. With ``teams_card_images_url`` the banner is a violet image,
-    the same in light and dark Teams, so its text is white, and the poppers
-    burst outwards; without it, the CDN popper on both sides, on a plain
-    banner in the theme's own colours."""
+def _congrats(name: str | None, customer: str, value: str) -> dict[str, Any]:
+    """The top of a won order's card, one compact band: a party popper,
+    congratulations to whoever's task it was, and the order's value on the
+    right. With ``teams_card_images_url`` the band is a violet image, the
+    same in light and dark Teams, so its text is white; without it, the CDN
+    popper on a plain band in the theme's own colours."""
     who = name.split()[0] if name and name.split() else None
     settings = get_settings()
     images = settings.teams_card_images_url.rstrip("/")
     light = {"color": "Light"} if images else {}
-
-    def popper(side: str, **extra: Any) -> dict[str, Any]:
-        url = (f"{images}/popper-{side}.png?v={CARD_IMAGES_VERSION}" if images
-               else settings.teams_card_popper_url)
-        return {
-            "type": "Column", "width": "auto", "verticalContentAlignment": "Center", **extra,
-            "items": [{"type": "Image", "url": url, "width": "72px", "altText": "Party popper"}],
-        }
-
+    popper = (f"{images}/popper-left.png?v={CARD_IMAGES_VERSION}" if images
+              else settings.teams_card_popper_url)
     banner: dict[str, Any] = {
         # Under the image, "accent" only shows if it can't be fetched.
         "type": "Container", "style": "accent", "bleed": True, "spacing": "None",
@@ -1674,27 +1843,46 @@ def _congrats(name: str | None, customer: str, value: str, details: str) -> dict
         "items": [{
             "type": "ColumnSet",
             "columns": [
-                popper("left"),
+                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
+                 "items": [{"type": "Image", "url": popper, "width": "40px",
+                            "altText": "Party popper"}]},
                 {
                     "type": "Column", "width": "stretch", "verticalContentAlignment": "Center",
                     "items": [
-                        _text(f"Congratulations, {who or 'team'}!", size="Large",
-                              weight="Bolder", horizontalAlignment="Center", **light),
+                        _text(f"Congratulations, {who or 'team'}!", size="Medium",
+                              weight="Bolder", **light),
                         _text(
-                            (f"Your quote won an order from **{customer}**. Great work! 👏"
-                             if who else f"We've won an order from **{customer}**! 👏"),
-                            horizontalAlignment="Center", spacing="None", **light,
+                            (f"Your quote won an order from **{customer}**." if who
+                             else f"We've won an order from **{customer}**."),
+                            size="Small", spacing="None", **light,
                         ),
-                        _text(value, size="Large", weight="Bolder",
-                              horizontalAlignment="Center", spacing="Small", **light),
-                        _caption(details, size="Small", horizontalAlignment="Center",
-                                 spacing="None", **light),
                     ],
                 },
-                popper("right", targetWidth=WIDE),
+                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
+                 "items": [_text(value, size="Large", weight="Bolder", wrap=False, **light)]},
             ],
         }],
     }
+
+
+def _order_tile(order: Order, mail: WatchedMail, *, cancelled: bool, changed: bool
+                ) -> dict[str, Any]:
+    """A won order's square is its order date — with the time when the
+    network gives it in UAE time; a changed or cancelled one's, the day the
+    mail came."""
+    if cancelled:
+        return _dated("CANCELLED", mail.received_at, "stop")
+    if changed:
+        return _dated("CHANGED", mail.received_at, "soon")
+    try:
+        day = datetime.strptime(_ordered_on(order, mail), "%d %b %Y").date()
+    except ValueError:
+        return _dated("ORDERED", mail.received_at, "won")
+    at = re.search(r"\b(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)?\s*GMT\+04", order.order_date or "")
+    if at:
+        hour = int(at[1]) % 12 + (12 if at[3] == "PM" else 0) if at[3] else int(at[1])
+        return _tile("ORDERED", _short(day), f"{hour:02d}:{at[2]}", "won")
+    return _tile("ORDERED", _short(day), day.strftime("%a"), "won")
 
 
 def _order_card(
@@ -1708,12 +1896,11 @@ def _order_card(
     away: str | None = None,
 ) -> dict[str, Any]:
     """The Teams post for a customer's order. A new order opens with
-    congratulations to whoever's task won it — party poppers, confetti, the
-    order's value; a changed or cancelled one with the customer and a badge
-    saying so. Then when it was ordered, on what terms, whose task it was and
-    how far it came — now at the order; what to do next; the customer's
-    message; then tabs — the order in full, the task, its files, the mail's
-    attachments."""
+    congratulations to whoever's task won it — party poppers, the order's
+    value. Then the order's day, the task and its owner, the terms, how far
+    the tender came — now at the order; what to do next; then tabs — the
+    order in full, the task, its files and the mail's. The customer's words
+    are not on it."""
     task = task or {}
     files = files or TaskFiles()
     people = people or {}
@@ -1723,206 +1910,109 @@ def _order_card(
     cancelled = mail.kind == ORDER_CANCELLED or order.status == "Cancelled"
     changed = not cancelled and (mail.kind == ORDER_CHANGED or order.status == "Changed")
     won = not cancelled and not changed
-    details = " · ".join(filter(None, [
-        number, f"version {order.version}" if order.version else None,
-        order.buyer if order.buyer and order.buyer != customer else None,
-    ]))
+    buyer = order.buyer if order.buyer and order.buyer != customer else None
     person = people.get((task.get("assignee_email") or "").lower())
+    title = _v(task.get("title") or order.project or f"Order from {customer}")
+    work = work_type(task.get("title"), order.project, order.header)
 
-    body: list[dict[str, Any]] = [
-        *_testing_note("Order cards go to the test channel only; nothing is written anywhere."),
-    ]
+    top = _testing_note("Order cards go to the test channel only; nothing is written anywhere.")
     if won:
-        body.append(_congrats(
+        top.append(_congrats(
             ((person or {}).get("displayName") or task.get("assignee")) if task else None,
-            customer, _money(order), details,
+            customer, _money(order),
+        ))
+    right: Right | None = (
+        None if cancelled else
+        (f"Version {order.version}", "Warning", None) if changed and order.version else
+        None if changed else
+        ("SAP Business Network", "Default", None) if on_network else None
+    )
+    event = "Order cancelled" if cancelled else "Order changed" if changed else "Purchase order"
+    inner: list[dict[str, Any]] = [_header(
+        _order_tile(order, mail, cancelled=cancelled, changed=changed),
+        work=work, event=event, right=right, title=title,
+        sub=" · ".join(filter(None, [customer, number, buyer])),
+    )]
+    if not task:
+        inner.append(_notice(
+            "**No task on the Proposals list carries this order's tender, PR or order "
+            "number.** Please check whose order it is."
         ))
     else:
-        badge = (
-            _badge("Order cancelled", icon="DismissCircle", style="Attention") if cancelled else
-            _badge("Order changed", icon="Edit", style="Warning")
-        )
-        body += [
-            {
-                "type": "ColumnSet",
-                "columns": [
-                    {
-                        "type": "Column", "width": "stretch",
-                        "items": [_text(customer, size="Large", weight="Bolder"),
-                                  _caption(details, spacing="None")],
-                    },
-                    {"type": "Column", "width": "auto", "targetWidth": WIDE, "items": [badge]},
-                ],
-            },
-            {**badge, "targetWidth": NARROW},
-        ]
-
-    owner = (
-        [_persona(person, task.get("assignee"))]
-        if task else [_text("No task found", weight="Bolder", color="Attention", spacing="None")]
-    )
+        if away:
+            inner.append(_away(task.get("assignee"), away))
+        inner.append(_profile(
+            "Won by" if won else "Task owner", person, task.get("assignee"),
+            task.get("assignee_email"), title,
+        ))
     took = _won_in(task, order, mail) if won and task else None
-    body += _facts([
-        *([] if won else [
-            ("Order value", [_text(_money(order), size="Large", weight="Bolder", color="Good",
-                                   spacing="None")]),
-        ]),
-        ("Ordered on", [_text(_ordered_on(order, mail), weight="Bolder", spacing="None")]),
-        ("Payment terms", [_text(_v(order.payment_terms), weight="Bolder", spacing="None",
-                                 maxLines=2)]),
-        *([("Won in", [
-            _text(took, weight="Bolder", spacing="None"),
-            _caption(f"{task.get('current_type') or 'Enquiry'} to order", size="Small",
-                     spacing="None"),
-        ])] if took else []),
-        ("Won by" if won and task else "Task owner", owner),
-    ])
-    if away and task:
-        body.append(_away_notice(task.get("assignee"), away))
-
-    if task:
-        body.append({"type": "Container", "separator": True, "spacing": "Medium",
-                     "items": _tracker(task, at=ORDER, won=won)})
-    else:
-        body.append(
-            {
-                "type": "Container", "style": "attention", "spacing": "Medium",
-                "items": [_with_icon(
-                    _icon("Warning", color="Attention"),
-                    _text("No task on the Proposals list carries this order's tender, PR or "
-                          "order number — please check whose order it is.", weight="Bolder"),
-                )],
-            }
-        )
+    inner.append(_grid([
+        *([] if won else [("Value", [_text(f"**{_money(order)}**", spacing="None")])]),
+        ("Payment terms", order.payment_terms),
+        ("Quote no.", task.get("quote_no")),
+        *([("Won in", [_runs(
+            (took, {}),
+            (f"  {task.get('current_type') or 'Enquiry'} to order",
+             {"size": "Small", "isSubtle": True}),
+            spacing="None",
+        )])] if took else []),
+    ]))
+    inner.append(_progress(_stages(task, at="won" if won else "changed" if changed else "stop")))
 
     if cancelled:
-        step = "The customer **cancelled** this order — stop any purchase made for it."
+        inner.append(_next_step(
+            "The customer **cancelled** this order. Stop any purchase made for it.", "stop"))
     elif changed:
-        step = ("The customer **changed** this order"
-                + (f" (version {order.version})" if order.version else "")
-                + " — check what changed before confirming it.")
+        inner.append(_next_step(
+            "The customer **changed** this order"
+            + (f" (version {order.version})" if order.version else "")
+            + ". Check what changed before confirming it.", "changed"))
     elif on_network:
-        step = "**Next:** confirm this order on SAP Business Network, then raise the purchase."
+        inner.append(_next_step(
+            "Confirm this order on SAP Business Network, then raise the purchase."))
     else:
-        step = "**Next:** acknowledge the order to the customer, then raise the purchase."
-    body.append(
-        {
-            "type": "Container", "style": "accent", "spacing": "Medium", "roundedCorners": True,
-            "items": [_with_icon(_icon("TaskListLtr", color="Accent"), _text(step))],
-        }
-    )
-
-    note, ask, _ = ask_of(mail.body)
-    said = order.message or ("" if on_network else ask)
-    if said:
-        when = mail.received_at.strftime("%d %b, %H:%M") if mail.received_at else ""
-        # "See more" only when three lines may not hold it.
-        long = len(said) > SHORT_MESSAGE
-        body.append(
-            {
-                "type": "ColumnSet", "separator": True, "spacing": "Medium",
-                "columns": [
-                    {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                     "items": [_icon("Mail", size="Medium", color="Accent")]},
-                    {
-                        "type": "Column", "width": "stretch", "spacing": "Small",
-                        "items": [
-                            _text(customer, weight="Bolder"),
-                            _caption(f"Customer message · {when} UTC", size="Small",
-                                     spacing="None"),
-                        ],
-                    },
-                    *([{"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                        "items": [_toggle(True), _toggle(False)]}] if long else []),
-                ],
-            }
-        )
-        body += [
-            _text(f"“{said}”", id="ask-short", maxLines=3),
-            _text(f"“{said}”", id="ask-full", isVisible=False),
-        ] if long else [_text(f"“{said}”")]
-    if note:
-        body.append(
-            {
-                "type": "Container", "style": "warning", "spacing": "Medium",
-                "items": [_text("Note from the CEO", weight="Bolder", size="Small"),
-                          _text(note, spacing="Small")],
-            }
-        )
+        inner.append(_next_step("Acknowledge the order to the customer, then raise the purchase."))
 
     refs = [*(f"RFQ {n}" for n in order.tenders), *(f"PR {n}" for n in order.prs)]
-    order_facts = [
-        ("Order no.", order.number),
-        ("Status", order.status),
-        ("Version", order.version),
-        ("Customer", order.customer or mail.customer),
-        ("Ordered by", order.buyer),
-        ("Value", _money(order) if order.amount else None),
-        ("Payment terms", order.payment_terms),
-        ("Ordered on", order.order_date),
-        ("Buyer's references", " · ".join(refs) or None),
-        ("Project", order.project),
+    # The value and terms are above the tabs: not again here.
+    order_cells: list[Cell] = [
+        (t, v) for t, v in (
+            ("Order no.", order.number), ("Status", order.status),
+            ("Version", order.version), ("Customer", order.customer or mail.customer),
+            ("Ordered by", order.buyer), ("Ordered on", _ordered_on(order, mail).lstrip("0")),
+        ) if v
+    ]
+    order_cells += [(t, v, True) for t, v in (
+        ("References", " · ".join(refs)), ("Project", order.project),
         ("Header text", order.header),
-    ]
-    tabs: list[tuple[str, str, str, list[dict[str, Any]]]] = [
-        ("order", "Order", "Receipt", [{
-            "type": "FactSet",
-            "facts": [{"title": t, "value": _v(v)} for t, v in order_facts if v],
-        }]),
-    ]
+    ) if v]
+    tabs: list[tuple[str, str, list[dict[str, Any]]]] = [("order", "Order", [_grid(order_cells)])]
     if task:
         status = _v(task.get("status"))
         if task.get("submission_status"):
             status += f" · {task['submission_status']}"
-        tabs.append(("task", "Task", "TaskListLtr", [{
-            "type": "FactSet",
-            "facts": [
-                {"title": "Task", "value": _v(task.get("title"))},
-                {"title": "Assigned to", "value": _v(task.get("assignee"))},
-                {"title": "Status", "value": status},
-                {"title": "Quote no.", "value": _v(task.get("quote_no"))},
-                {"title": "Stage", "value": _v(task.get("current_type"))},
-                {"title": "Negotiation", "value": _v(task.get("negotiation"))},
-                {"title": "Order status", "value": _v(task.get("order_status"))},
-                {"title": "Created", "value": _day(task.get("created_at"))},
-            ],
-        }]))
-        if files.files:
-            tabs.append(("files", f"Task files ({len(files.files)})", "Folder",
-                         _file_grid(files.files, shown)))
-        elif files.attachments_hidden:
-            tabs.append(("files", "Task files", "Folder", [
-                _caption("The task has attachments — open the task to see them.")
-            ]))
-    if mail.attachment_names:
-        tabs.append(("mail-files", f"Mail attachments ({len(mail.attachment_names)})", "Attach", [
-            _with_icon(_icon(_FILE_ICONS.get(n.rpartition(".")[2].lower(), "Document"),
-                             color="Accent", filled=False), _text(n), spacing="Small")
-            for n in mail.attachment_names[:15]
-        ]))
-    body += _tabs(tabs)
+        tabs.append(("task", "Task", [_grid([
+            ("Task", task.get("title"), True),
+            ("Status", status),
+            ("Quote no.", task.get("quote_no")),
+            ("Stage", task.get("current_type")),
+            ("Negotiation", task.get("negotiation")),
+            ("Created", _day_short(task.get("created_at"))),
+            ("Order status", task.get("order_status")),
+            ("Proposals list", _with_open(f"#{task.get('item_id') or '—'}", task.get("url"))),
+        ])]))
+    if tab := _files_tab(files, mail.attachment_names or [], shown):
+        tabs.append(tab)
+    inner += _tabs(tabs)
 
-    body += _footer(ai=_ai_helped(mail))
-    card: dict[str, Any] = {
-        "type": "AdaptiveCard",
-        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-        "version": "1.5",
-        "msteams": {"width": "Full"},
-        "body": body,
-    }
-    links = []
+    actions = []
     if on_network:
-        links.append({"type": "Action.OpenUrl", "title": "Open SAP Business Network",
-                      "url": BUSINESS_NETWORK, "iconUrl": "icon:Open"})
+        actions.append(_link("Open SAP Business Network", BUSINESS_NETWORK, "Open", main=True))
     if task.get("url"):
-        links.append({"type": "Action.OpenUrl", "title": "Open task", "url": task["url"],
-                      "iconUrl": "icon:TaskListLtr"})
+        actions.append(_link("Open task", task["url"], "TaskListLtr", main=not actions))
     if files.folder_url:
-        links.append({"type": "Action.OpenUrl", "title": "Open folder",
-                      "url": files.folder_url, "iconUrl": "icon:Folder"})
-    if links:
-        card["actions"] = links
-    return card
+        actions.append(_link("Folder", files.folder_url, "Folder"))
+    return _designed(top=top, inner=inner, ai=_ai_helped(mail), actions=actions)
 
 
 def sample_order_card(
@@ -2056,37 +2146,15 @@ def _standing_row(person: dict[str, Any]) -> dict[str, Any]:
 
 
 def _footer(*, ai: bool) -> list[dict[str, Any]]:
-    """The note at the foot of every card: who sent it — the app, not a
-    person — with the logo, and whether a model had a hand in it."""
-    badge = (
-        {"type": "Badge", "text": "AI-assisted", "icon": "Sparkle", "size": "Medium",
-         "shape": "Rounded", "style": "Informative", "appearance": "Tint",
-         "fallback": _caption("AI-assisted", size="Small")}
-        if ai else
-        {"type": "Badge", "text": "Automated", "icon": "Bot", "size": "Medium",
-         "shape": "Rounded", "style": "Subtle", "appearance": "Tint",
-         "fallback": _caption("Automated", size="Small")}
-    )
-    note = (
-        "AI-generated message from **Hamdaz ERP**. Please check before acting on it."
-        if ai else "Automated message from **Hamdaz ERP**."
-    )
-    return [{
-        "type": "Container", "separator": True, "spacing": "Large",
-        "items": [{
-            "type": "ColumnSet",
-            "columns": [
-                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                 "items": [{"type": "Image", "url": get_settings().teams_card_logo_url,
-                            "width": "32px", "altText": "Hamdaz"}]},
-                {"type": "Column", "width": "stretch", "verticalContentAlignment": "Center",
-                 "spacing": "Small",
-                 "items": [_caption(note, size="Small")]},
-                {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                 "items": [badge]},
-            ],
-        }],
-    }]
+    """Only when a model had a hand in the card, a line at its foot saying
+    so; the post itself says who sent it."""
+    if not ai:
+        return []
+    return [{"type": "Container", "spacing": "Medium", "items": [_with_icon(
+        _icon("Sparkle", size="xxSmall", color="Accent"),
+        _caption("A model helped read this mail. Please check before acting on it.",
+                 size="Small"),
+    )]}]
 
 
 def _in_real_list(task: MailWatchTestTask) -> bool:

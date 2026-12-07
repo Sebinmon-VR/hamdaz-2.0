@@ -26,7 +26,6 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,23 +36,26 @@ from app.mailwatch.teams import (
     CARD_BYTES,
     FILE_ROWS,
     MAX_ATTEMPTS,
-    NARROW,
-    WIDE,
+    UAE,
     TaskFiles,
     TeamsError,
     TeamsPoster,
-    _badge,
-    _caption,
-    _countdown,
-    _facts,
-    _file_grid,
-    _footer,
-    _heading,
-    _persona,
+    _bcd,
+    _designed,
+    _files_tab,
+    _fresh,
+    _grid,
+    _header,
+    _link,
+    _profile,
+    _progress,
     _tabs,
     _testing_note,
-    _text,
     _v,
+    _with_open,
+    _work_cell,
+    create_quote_url,
+    work_type,
 )
 from app.models.mailwatch import MailWatchManualTask, MailWatchTestTask
 from app.models.proposal_index import ProposalIndexItem
@@ -124,94 +126,51 @@ def _card(
     people: dict[str, dict[str, str]],
     shown: int,
 ) -> dict[str, Any]:
+    """The card for a task added by hand, laid out as the mail watch's own:
+    its BCD, who it is for — and that it was assigned by hand, the one card
+    that says why — where it stands (just added), then tabs: the task and its
+    files."""
     stage = (item.current_type or "").upper() or "Tender"
-    badge = _badge("New task", icon="AddCircle", style="Good")
+    title = _v(item.title)
+    work = work_type(item.title)
     created = (
-        item.sp_created_at.astimezone(ZoneInfo("Asia/Dubai")).strftime("%d %b, %H:%M")
-        if item.sp_created_at else ""
+        item.sp_created_at.astimezone(UAE).strftime("%d %b, %H:%M") if item.sp_created_at else ""
     )
-    body: list[dict[str, Any]] = [
-        *_testing_note("Posted to the test channel. A task added to the Proposals list by hand."),
-        {
-            "type": "ColumnSet", "spacing": "Small",
-            "columns": [
-                {
-                    "type": "Column", "width": "stretch",
-                    "items": [
-                        _text(_v(item.title), size="Large", weight="Bolder"),
-                        _caption(
-                            f"{_v(item.end_user)} · added to the Proposals list"
-                            + (f" {created} UAE" if created else ""),
-                            spacing="None",
-                        ),
-                    ],
-                },
-                {"type": "Column", "width": "auto", "targetWidth": WIDE, "items": [badge]},
-            ],
-        },
-        {**badge, "targetWidth": NARROW},
+    tile, right = _bcd(item.bid_closing_date or item.deadline)
+    inner: list[dict[str, Any]] = [
+        _header(tile, work=work, event="New task", right=right, title=title,
+                sub=f"{_v(item.end_user)} · added to the Proposals list"
+                    + (f" {created} UAE" if created else "")),
+        _profile("Assigned by hand on the list", people.get((item.assigned_email or "").lower()),
+                 item.assigned_name, item.assigned_email, title),
+        _progress(_fresh(stage, verb="added")),
     ]
 
-    bcd_day = item.bid_closing_date or item.deadline
-    countdown = _countdown(bcd_day.isoformat() if bcd_day else None)
-    bcd = (
-        [_text(countdown[0], weight="Bolder", color=countdown[1], spacing="None"),
-         _caption(bcd_day.strftime("%d %b %Y"), size="Small", spacing="None")]
-        if countdown and bcd_day else [_text("Not given", isSubtle=True, spacing="None")]
-    )
-    body += _facts([
-        ("Assigned to", [_persona(people.get((item.assigned_email or "").lower()),
-                                  item.assigned_name)]),
-        ("Assigned by", [_text("Hand — on the list", weight="Bolder", spacing="None")]),
-        ("Type", [_text(stage, weight="Bolder", spacing="None")]),
-        ("BCD", bcd),
-    ])
+    tabs: list[tuple[str, str, list[dict[str, Any]]]] = [("task", "Task", [_grid([
+        ("Status", item.status),
+        ("Stage", item.current_type),
+        ("Work type", _work_cell(work)),
+        ("End user", item.end_user),
+        ("Start", _v(item.start_date and f"{item.start_date.day} {item.start_date:%b}")),
+        ("Quote no.", item.quote_no),
+        ("Proposals list", _with_open(f"#{item.item_id}", url)),
+        ("Remarks", item.remarks, True),
+    ])])]
+    if tab := _files_tab(files, [], shown):
+        tabs.append(tab)
+    inner += _tabs(tabs)
 
-    def day(value: Any) -> str:
-        return _v(value and value.strftime("%d %b %Y"))
-
-    tabs: list[tuple[str, str, str, list[dict[str, Any]]]] = [(
-        "task", "Task", "TaskListLtr", [
-            _caption(f"On the Proposals list (item {item.item_id}):", size="Small"),
-            {
-                "type": "FactSet", "spacing": "Small",
-                "facts": [
-                    {"title": "Title", "value": _v(item.title)},
-                    {"title": "Assigned To", "value": _v(item.assigned_name)},
-                    {"title": "Status", "value": _v(item.status)},
-                    {"title": "CurrentType", "value": _v(item.current_type)},
-                    {"title": "End User", "value": _v(item.end_user)},
-                    {"title": "Start Date", "value": day(item.start_date)},
-                    {"title": "BCD", "value": day(bcd_day)},
-                    {"title": "Quote no.", "value": _v(item.quote_no)},
-                    {"title": "Remarks", "value": _v(item.remarks)},
-                ],
-            },
-        ],
-    )]
-    if files.files:
-        tabs.append(("files", f"Files ({len(files.files)})", "Attach",
-                     [_heading(f"Its files ({len(files.files)})"),
-                      *_file_grid(files.files, shown)]))
-    elif files.attachments_hidden:
-        tabs.append(("files", "Files", "Attach",
-                     [_caption("It has attachments — open the task to see them.", size="Small")]))
-    body += _tabs(tabs)
-    body += _footer(ai=False)
-
-    actions = [{"type": "Action.OpenUrl", "title": "Open in Proposals", "url": url,
-                "iconUrl": "icon:Open"}]
+    actions = [_link("Create quote with agent", create_quote_url(item.item_id), "Sparkle",
+                     main=True),
+               _link("Open task", url, "Open")]
     if files.folder_url:
-        actions.append({"type": "Action.OpenUrl", "title": "Open folder",
-                        "url": files.folder_url, "iconUrl": "icon:Folder"})
-    return {
-        "type": "AdaptiveCard",
-        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-        "version": "1.5",
-        "msteams": {"width": "Full"},
-        "body": body,
-        "actions": actions,
-    }
+        actions.append(_link("Folder", files.folder_url, "Folder"))
+    return _designed(
+        top=_testing_note(
+            "Posted to the test channel. A task added to the Proposals list by hand."
+        ),
+        inner=inner, ai=False, actions=actions,
+    )
 
 
 # ── posting ──────────────────────────────────────────────────────────
