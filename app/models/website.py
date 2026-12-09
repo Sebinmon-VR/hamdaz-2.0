@@ -32,8 +32,16 @@ class WebsiteEnquiryStatus(StrEnum):
     NEW = "new"
     CONTACTED = "contacted"
     QUALIFIED = "qualified"
+    #: A quote has been sent to them.
+    QUOTED = "quoted"
+    #: Waiting on them, or to call back later.
+    FOLLOW_UP = "follow_up"
     WON = "won"
     LOST = "lost"
+    #: Closed: not something we supply.
+    NOT_A_FIT = "not_a_fit"
+    #: The same enquiry is already on the list.
+    DUPLICATE = "duplicate"
     #: Got past the honeypot but is plainly not a customer. Kept rather than
     #: deleted, so a pattern in what gets through can be seen and blocked.
     SPAM = "spam"
@@ -86,8 +94,16 @@ class WebsiteEnquiry(Base, UUIDPrimaryKey, Timestamped):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
 
+    #: In the bin: hidden from the list, kept under "Deleted" until restored. The
+    #: status is left as it was, so a restore puts it back exactly where it stood.
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
     assigned_to: Mapped[User | None] = relationship(foreign_keys=[assigned_to_id], lazy="joined")
     handled_by: Mapped[User | None] = relationship(foreign_keys=[handled_by_id], lazy="joined")
+    deleted_by: Mapped[User | None] = relationship(foreign_keys=[deleted_by_id], lazy="joined")
 
 
 class WebsiteEnquirySettings(Base, Timestamped):

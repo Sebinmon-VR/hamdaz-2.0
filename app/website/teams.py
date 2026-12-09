@@ -90,7 +90,8 @@ async def send_new(w: ITSupportWorker) -> None:
         rows = (await session.scalars(
             select(WebsiteEnquiry)
             .where(WebsiteEnquiry.created_at >= now - FRESH,
-                   WebsiteEnquiry.status != WebsiteEnquiryStatus.SPAM.value)
+                   WebsiteEnquiry.status != WebsiteEnquiryStatus.SPAM.value,
+                   WebsiteEnquiry.deleted_at.is_(None))
             .order_by(WebsiteEnquiry.created_at)
         )).unique().all()
         if not rows:

@@ -100,6 +100,8 @@ from app.taskcalendar.graph import TaskCalendar
 from app.taskcalendar.router import router as task_calendar_router
 from app.taskcalendar.worker import TaskCalendarWorker
 from app.teams.router import router as teams_router
+from app.website.bin import router as website_bin_router
+from app.website.manual import router as website_manual_router
 from app.website.public import router as website_public_router
 from app.website.router import router as website_router
 from app.zoho.cache import QuoteCache
@@ -415,6 +417,8 @@ def create_app() -> FastAPI:
     app.include_router(payroll_invoice_router, prefix=settings.api_prefix)
     app.include_router(reports_admin_router, prefix=settings.api_prefix)
     app.include_router(reports_router, prefix=settings.api_prefix)
+    app.include_router(website_manual_router, prefix=settings.api_prefix)
+    app.include_router(website_bin_router, prefix=settings.api_prefix)
     app.include_router(website_router, prefix=settings.api_prefix)
     # Mounted at the root, NOT under the API prefix, and holding no
     # authentication dependency of any kind. That separation is the whole

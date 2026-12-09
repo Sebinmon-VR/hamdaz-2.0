@@ -60,6 +60,9 @@ class EnquiryOut(EnquirySummaryOut):
     handled_at: datetime | None
     handled_by: PersonOut | None
     updated_at: datetime
+    #: In the bin since then, put there by them; None while on the list.
+    deleted_at: datetime | None = None
+    deleted_by: PersonOut | None = None
 
 
 class EnquiryUpdateIn(BaseModel):
@@ -71,7 +74,8 @@ class EnquiryUpdateIn(BaseModel):
 
 
 class RecipientOut(PersonOut):
-    """Somebody who can be picked to be told."""
+    """Somebody who can be picked to be told. ``id`` is their user id, or their
+    Entra object id while they have never signed in to the ERP."""
 
     #: Can open the enquiries page, so the link in the message works for them.
     can_open: bool
@@ -88,7 +92,7 @@ class EnquirySettingsOut(BaseModel):
     can_edit: bool
     updated_at: datetime | None
     updated_by: str | None
-    #: Everyone who can be picked: every active user.
+    #: Everyone who can be picked: the Microsoft directory, plus any active user it missed.
     people: list[RecipientOut]
 
 

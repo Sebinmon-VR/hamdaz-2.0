@@ -212,8 +212,12 @@ async def listing(
     search: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    binned: bool = False,
 ) -> tuple[list[WebsiteEnquiry], int, dict[str, int]]:
-    query = select(WebsiteEnquiry)
+    """The list, or with ``binned`` the bin. Counts are of the list, plus
+    ``deleted`` for what is in the bin."""
+    in_bin = WebsiteEnquiry.deleted_at.is_not(None)
+    query = select(WebsiteEnquiry).where(in_bin if binned else WebsiteEnquiry.deleted_at.is_(None))
     if status is not None:
         query = query.where(WebsiteEnquiry.status == status.value)
     words = (search or "").strip()
@@ -236,10 +240,15 @@ async def listing(
     counts = {s.value: 0 for s in WebsiteEnquiryStatus}
     for key, n in (
         await session.execute(
-            select(WebsiteEnquiry.status, func.count()).group_by(WebsiteEnquiry.status)
+            select(WebsiteEnquiry.status, func.count())
+            .where(WebsiteEnquiry.deleted_at.is_(None))
+            .group_by(WebsiteEnquiry.status)
         )
     ).all():
         counts[str(key)] = int(n)
+    counts["deleted"] = int(
+        await session.scalar(select(func.count()).select_from(WebsiteEnquiry).where(in_bin)) or 0
+    )
     return list(rows), total, counts
 
 
