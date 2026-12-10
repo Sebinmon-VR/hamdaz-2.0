@@ -8,8 +8,9 @@ person is checked here, and the reason they can't take it is said in words
 the card and the task can carry ("Serving notice, last working day 30 Nov
 2026").
 
-Read live, like the labels: from the HR exit record, the account, and
-approved leave on the office's day.
+Read live, like the labels: from the HR exit record, the account, the labels
+that take somebody out of the team's rotation, and approved leave on the
+office's day.
 """
 
 from __future__ import annotations
@@ -19,8 +20,11 @@ from datetime import date
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.assignment import service as policy_service
 from app.hr.staff import office_today
-from app.labels.service import leaving_reasons, on_leave_today
+from app.labels.service import effective_labels, leaving_reasons, on_leave_today
+from app.models.labels import LabelSource
+from app.models.team import Team
 from app.models.user import User
 
 
@@ -41,10 +45,42 @@ async def away_reasons(
     return out
 
 
+async def out_of_rotation(session: AsyncSession, user: User, team: Team) -> str | None:
+    """Why ``team``'s rotation gives this person no work at all, or ``None``.
+
+    Somebody an admin took out by hand — the 'excluded-from-rotation' label,
+    or any label the team's policy excludes or gives no capacity. That is how
+    a person who has moved on is usually marked, with no exit recorded and the
+    account still on; the rotation skipped them and a tender that came back
+    to "whoever had it" did not. Labels given by hand only: leave and notice
+    are answered with their dates in :func:`away_reason`, and a new joiner
+    who worked on a tender still knows it.
+    """
+    policy = await policy_service.for_team(session, team.id)
+    held = await effective_labels(
+        session, [user], team_id=team.id, new_joiner_days=policy.new_joiner_days,
+        new_joiner_from_first_seen=policy.new_joiner_from_first_seen,
+    )
+    keys = {
+        label.key for label in held.get(user.id, []) if label.source == LabelSource.MANUAL
+    }
+    if policy_service.is_excluded(policy, keys) is None:
+        return None
+    return f"Taken out of the {team.name} rotation"
+
+
 async def away_reason(
-    session: AsyncSession, email: str | None, *, on: date | None = None
+    session: AsyncSession,
+    email: str | None,
+    *,
+    on: date | None = None,
+    team: Team | None = None,
 ) -> str | None:
     """Why ``email`` can't take work today, or ``None`` when they can.
+
+    With ``team``, somebody its rotation gives no work can't either
+    (:func:`out_of_rotation`) — asked when a tender is handed back, not when
+    a person is only being written to.
 
     Somebody this app has no account for is not refused: a name on an old
     Proposals row may be spelled differently here, and handing their tender
@@ -62,6 +98,8 @@ async def away_reason(
         return leaving[user.id]
     if not user.is_active:
         return "Account switched off"
+    if team is not None and (out := await out_of_rotation(session, user, team)):
+        return out
     away = await on_leave_today(session, [user.id], on=day)
     if user.id in away:
         return away[user.id]

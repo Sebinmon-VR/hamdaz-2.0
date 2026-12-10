@@ -361,10 +361,10 @@ async def plan(
         task.remarks = "TESTING — " + task.remarks
 
     # Whoever had the tender gets it back — unless they can't take it today
-    # (resigned, switched off, on leave): then it goes to the rotation, and
-    # the task says who worked on it before.
+    # (resigned, switched off, taken out of the rotation, on leave): then it
+    # goes to the rotation, and the task says who worked on it before.
     away = (
-        await away_reason(session, earlier.get("assignee_email"))
+        await away_reason(session, earlier.get("assignee_email"), team=team)
         if mail.verdict in FOLLOWS_EARLIER else None
     )
     if mail.verdict in FOLLOWS_EARLIER and away is not None:

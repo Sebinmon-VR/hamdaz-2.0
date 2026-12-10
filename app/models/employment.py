@@ -24,7 +24,7 @@ import uuid
 from datetime import date, datetime
 from enum import StrEnum
 
-from sqlalchemy import Date, DateTime, ForeignKey, Index, String, Text, text
+from sqlalchemy import Date, DateTime, ForeignKey, Index, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -41,6 +41,14 @@ class ExitKind(StrEnum):
 
 class EmployeeExit(Base, UUIDPrimaryKey, Timestamped):
     __tablename__ = "employee_exits"
+
+    #: Made here, not in Postgres: the table was created without the default
+    #: the mixin expects, so a row sent without an id was refused — and nobody
+    #: could be marked as leaving.
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4,
+        server_default=func.gen_random_uuid(),
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -94,6 +102,12 @@ class EmploymentEvent(Base, UUIDPrimaryKey, Timestamped):
 
     __tablename__ = "employment_events"
     __table_args__ = (Index("ix_employment_events_user_created", "user_id", "created_at"),)
+
+    #: Made here for the same reason as ``EmployeeExit.id``.
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4,
+        server_default=func.gen_random_uuid(),
+    )
 
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")

@@ -2255,7 +2255,13 @@ async def _holder_away(
     if test_task is not None:
         return None
     task = _holder_task(mail, group)
-    return await away_reason(session, (task or {}).get("assignee_email")) if task else None
+    if not task:
+        return None
+    try:
+        team = await assign._team(session)
+    except assign.AssignError:
+        team = None
+    return await away_reason(session, task.get("assignee_email"), team=team)
 
 
 def _mention_of(
