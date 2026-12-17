@@ -1035,10 +1035,12 @@ def zoho_price(
     """The line's price in Zoho's order, or ``None`` when the line is priced
     on its cost in the quote's currency instead.
 
-    Only for a line bought in AED on a quote in another currency, still at its
-    supplier's price: a cost changed by hand since is the figure the person
-    meant, and the price is built on it. A line from a supplier in any other
-    currency has no Zoho item price to convert, and is priced on its cost.
+    Only for a line bought in AED on a quote in another currency, whose cost
+    is an AED figure: still its supplier's price, or a cost typed in AED in
+    the editor (see ``_typed_in_base``). A cost typed in the quote's own
+    currency is the figure the person meant, and the price is built on it. A
+    line from a supplier in any other currency has no Zoho item price to
+    convert, and is priced on its cost.
     """
     if margin_percent >= Decimal(100) or item.cost_rate is None or item.cost_rate <= 0:
         return None
@@ -1050,20 +1052,56 @@ def zoho_price(
     if theirs != ZOHO_BASE or ours == ZOHO_BASE:
         return None
     fx = _zoho_fx(request, theirs, offer_rate)
+    if fx is None:
+        return None
     # Still the supplier's price, converted: to four places now, to the cent
     # on a quote costed before that changed.
-    if fx is None or item.cost_rate not in (
+    if item.cost_rate not in (
         _tidy(unit / fx),
         _cost(unit / fx),
         (unit / fx).quantize(_PRICE, rounding=ROUND_HALF_UP),
     ):
-        return None
-    charges = ((landed_each or item.cost_rate) - item.cost_rate) * fx
+        typed = _typed_in_base(item.cost_rate, fx)
+        if typed is None:
+            return None
+        unit = typed
+    # The landed cost each is kept to six places and a cost to eight, so a
+    # line with no charges at all can differ by the rounding alone — enough
+    # to tip 125.875 to 125.87. Under one step of the six places is nothing.
+    extra = (landed_each or item.cost_rate) - item.cost_rate
+    charges = extra * fx if abs(extra) >= _EACH_STEP else Decimal(0)
     landed = unit + charges
     raw = sell_at(landed, margin_percent)
     sell = raw.quantize(sell_step(theirs), rounding=ROUND_HALF_UP)
     rate = (sell / fx).quantize(sell_step(ours), rounding=ROUND_HALF_UP)
     return ZohoPrice(unit, theirs, fx, charges, landed, raw, sell, rate)
+
+
+#: How close a cost, turned back into AED, has to sit to a whole fils to be an
+#: AED figure. The editor stores a cost typed in AED as AED ÷ Zoho's rate to
+#: eight places, which comes back within 0.00000002; a cost typed in dollars
+#: to the cent lands this close to a fils once in five thousand.
+_BASE_COST_TOLERANCE: Final = Decimal("0.000001")
+#: One step of a line's landed cost each (``bidpack._EACH``).
+_EACH_STEP: Final = Decimal("0.000001")
+
+
+def _typed_in_base(cost: Decimal, fx: Decimal) -> Decimal | None:
+    """The AED figure a cost was typed as, when it was typed in AED.
+
+    A cost changed by hand on a USD quote used to be dollars and nothing else,
+    so AED 4,889 went in as USD 1,331.24 — already converted, already cut to
+    the cent — and 1,331.24 ÷ 0.8 is 1,664.05 where Zoho, pricing the AED
+    4,889 first (6,111.25, then ÷ 3.672501), shows 1,664.06 (QT-002004,
+    17 Dec 2026). The editor now takes the cost in AED and stores it at eight
+    places, and this reads the AED figure back so the line is priced in
+    Zoho's order. ``None`` when the cost is not a whole-fils AED amount: it
+    was typed in the quote's currency, and is priced there."""
+    base = cost * fx
+    fils = base.quantize(_PRICE, rounding=ROUND_HALF_UP)
+    if fils <= 0 or abs(base - fils) > _BASE_COST_TOLERANCE:
+        return None
+    return fils
 
 
 def _row_for(item: QuoteRequestItem, rows: list[SupplierQuoteItem]) -> SupplierQuoteItem | None:

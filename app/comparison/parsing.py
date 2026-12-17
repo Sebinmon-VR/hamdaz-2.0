@@ -45,8 +45,11 @@ logger = logging.getLogger("hamdaz.comparison")
 _COLUMNS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     (
         "unit_price",
+        # "unit p." is RS / IME's heading. Unknown, the unit price came from
+        # their Amount column ÷ the quantity, and that column has the VAT in
+        # it: 832.92 was read as 874.566 (RFQ 6000158953, 17 Dec 2026).
         ("unit price", "unit rate", "rate/unit", "price/unit", "unit cost", "u/price",
-         "price each", "each", "rate", "price"),
+         "unit p.", "price each", "each", "rate", "price"),
     ),
     (
         "line_total",
@@ -345,6 +348,26 @@ def _find_header(table: list[list[str]]) -> tuple[int, dict[str, int]] | None:
     return None
 
 
+#: A heading that is two columns run together: a price, then a tax rate.
+_PRICE_THEN_PERCENT: Final = re.compile(r"(?i)\S.*\s(?:vat|tax|gst)\s*(?:%|rate|percent)\s*$")
+#: Two figures in one cell: "832.92 5".
+_TWO_FIGURES: Final = re.compile(r"^\s*(\S*\d\S*)\s+(\d{1,2}(?:\.\d+)?)\s*%?\s*$")
+
+
+def _before_percent(cell: str | None, heading: str | None) -> str | None:
+    """The price out of a cell that holds a price and a tax rate.
+
+    A table rebuilt from where the words sit can run two narrow columns into
+    one: RS / IME's "Unit P." and "VAT%" came through as one column headed
+    "Unit P. VAT%" with "832.92 5" in it, and read as one figure that is
+    832.925. Only where the heading says there are two, and the cell has two
+    figures: the first is the price."""
+    if not cell or not heading or not _PRICE_THEN_PERCENT.search(heading):
+        return cell
+    match = _TWO_FIGURES.match(cell)
+    return match.group(1) if match else cell
+
+
 def _items_from_table(table: list[list[str]]) -> list[ExtractedItem]:
     found = _find_header(table)
     if not found:
@@ -368,6 +391,13 @@ def _items_from_table(table: list[list[str]]) -> list[ExtractedItem]:
         None,
     )
 
+    price_at = columns.get("unit_price")
+    price_heading = (
+        table[header_at][price_at]
+        if price_at is not None and price_at < len(table[header_at])
+        else ""
+    )
+
     items: list[ExtractedItem] = []
     considered = 0
     for row in table[header_at + 1 :]:
@@ -386,7 +416,7 @@ def _items_from_table(table: list[list[str]]) -> list[ExtractedItem]:
         if not description or _NOT_AN_ITEM.match(description):
             continue
 
-        unit_price = to_number(cell(row, "unit_price"))
+        unit_price = to_number(_before_percent(cell(row, "unit_price"), price_heading))
         line_total = to_number(cell(row, "line_total"))
         quantity = to_number(cell(row, "quantity")) or Decimal(1)
 
