@@ -599,10 +599,13 @@ async def answer(
     """Their message, read as the answer to an open costing question, or as
     "next" to a notice. True when it was (and was acted on); False leaves it
     to the chat. Answered, the next quote waiting goes (one at a time)."""
-    from app.quotewatch import costing, teams
+    from app.quotewatch import approval, costing, teams
 
     if w._factory is None or not words:
         return False
+    # "send for approval": a draft costing made here goes, only when asked.
+    if approval.asked_for(words) and not chat_busy_with_plan:
+        return await approval.answer(w, chat, user_id, words, batch)
     try:
         row = await open_ask(w, chat.email, batch)
         if row is None:

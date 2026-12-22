@@ -9,7 +9,8 @@ margin they gave, and the selling & costing PDF filed in the task's folder
 and sent back in the chat as a file.
 
 **A draft.** Nothing is submitted: the user, 2026-12-22, "no need to send for
-the approval, just need to draft it". It is made in the name of the person
+the approval, just need to draft it" — until its person writes "send for
+approval" in Teams (approval.py). It is made in the name of the person
 who said yes, with their roles; a costing somebody else already started is
 not touched. The supplier's mail is only read.
 """
@@ -425,6 +426,7 @@ def done_message(
         + f" · {result['lines']} line{'s' if result['lines'] != 1 else ''}",
         "It's a draft: nothing has gone for approval."
         + (f' <a href="{_e(link)}">open costing</a>' if link else ""),
+        "When it's ready, reply <b>send for approval</b>, or send it from the costing.",
     ]
     if result.get("missing"):
         lines.append(f"<i>Before it can go: {_e(result['missing'])}</i>")
@@ -479,6 +481,12 @@ async def build(w: ITSupportWorker, ask_id: uuid.UUID, chat: Chat, user_id: uuid
             )
             chat.seen.add(str(message.get("id")))
             sent = True
+            # A Teams reply to it ("send for approval") names this costing.
+            async with w._factory() as session:
+                stored = await session.get(QuoteAsk, ask_id)
+                if stored is not None and message.get("id"):
+                    stored.result = {**(stored.result or {}), "done_message": str(message["id"])}
+                    await session.commit()
         except Exception as exc:  # noqa: BLE001 - the link is sent instead
             logger.info("quote watch: the costing PDF card was refused: %s", exc)
     if not sent:
