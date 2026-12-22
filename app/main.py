@@ -85,6 +85,8 @@ from app.proposals.analytics import WorkloadCache
 from app.proposals.oversight import TeamTasksCache
 from app.proposals.router import router as proposals_router
 from app.proposals.sharepoint import SharePointProposals
+from app.quotewatch.router import router as quotewatch_router
+from app.quotewatch.worker import QuoteWatchWorker
 from app.quoting.mailer import QuoteMailer
 from app.quoting.probability import WinRates
 from app.quoting.router import router as quoting_router
@@ -276,6 +278,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.mailwatch_worker.start()
     else:
         logger.info("mail watch loop off on this server (MAILWATCH_WORKER_ENABLED)")
+    # Supplier quotes in the presales inboxes, matched to their tasks. Read
+    # only; off until a super admin switches it on; the same production-only
+    # rule as the mail watch. The Teams half is the IT Support worker's.
+    app.state.quotewatch_worker = QuoteWatchWorker(
+        factory=get_session_factory(),
+        reader=app.state.mail_reader,
+        model=app.state.agent_model,
+        sharepoint=app.state.sharepoint,
+        # A found quote's prices: read as Quote requests reads them, then
+        # checked by a second reading (app/quotewatch/offers.py).
+        extractor=app.state.quote_extractor,
+        text_model=app.state.text_model,
+        settings=settings,
+    )
+    if settings.mailwatch_worker_on:
+        app.state.quotewatch_worker.start()
     # The always-on agents: a task assigned to somebody starts their agent
     # (Nova, for presales), and runs a restart cut off are picked up. Off
     # unless AGENT_TRIGGERS_ENABLED is set — see app/agents/worker.py — and
@@ -311,6 +329,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.task_calendar_worker.stop()
         await app.state.ariba_worker.stop()
         await app.state.mailwatch_worker.stop()
+        await app.state.quotewatch_worker.stop()
         if app.state.agent_worker is not None:
             await app.state.agent_worker.stop()
         await app.state.itsupport_worker.stop()
@@ -411,6 +430,7 @@ def create_app() -> FastAPI:
     app.include_router(intake_router, prefix=settings.api_prefix)
     app.include_router(mailwatch_webhook_router, prefix=settings.api_prefix)
     app.include_router(mailwatch_router, prefix=settings.api_prefix)
+    app.include_router(quotewatch_router, prefix=settings.api_prefix)
     # Teams posts to it with the bot service's signature, not a session.
     app.include_router(nova_router, prefix=settings.api_prefix)
     app.include_router(payroll_router, prefix=settings.api_prefix)

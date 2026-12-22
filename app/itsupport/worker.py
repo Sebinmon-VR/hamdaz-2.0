@@ -87,6 +87,8 @@ from app.models.team import Team, TeamMembership
 from app.models.user import User
 from app.proposals.oversight import TeamTasksCache
 from app.proposals.sharepoint import SharePointProposals
+from app.quotewatch import asks as quotewatch_asks
+from app.quotewatch import teams as quotewatch_teams
 from app.website import teams as website_teams
 
 logger = logging.getLogger("hamdaz.itsupport")
@@ -366,6 +368,9 @@ class ITSupportWorker:
         self.me_id: str | None = None
         #: The brain, when it can run: Claude with the ERP as the person.
         self._erp = ERP(app, settings) if app is not None else None
+        #: The app itself, for the services a job uses as the app does (the
+        #: quote watch's costing: Zoho, the quote drive, the quote reader).
+        self._app = app
         #: Each overseen team's members and who of them is away, with when read.
         self._team_people: dict[uuid.UUID, tuple[list, dict, float]] = {}
         self._team_age: dict[uuid.UUID, int] = {}
@@ -962,6 +967,11 @@ class ITSupportWorker:
                             chat.email, ask.label, ask.place)
                 self._spawn(self._find_for(chat, ask), "itsupport-find")
                 return
+            # The quote watch's costing question answered ("yes 1 at 15%",
+            # "no", "wait"): rules, no model; a yes makes the draft costing.
+            if words and await quotewatch_asks.answer(
+                    self, chat, user_id, words, batch, chat_busy_with_plan=chat.plan is not None):
+                return
             # Small talk ("hi", "test", "thanks", "ok", "bye") gets a colleague's
             # one line, no model, when nothing is waiting on their answer (an
             # "ok" to a plan is a yes, handled below).
@@ -1490,6 +1500,7 @@ class ITSupportWorker:
         return [("attendance links", lambda chats: attendance_teams.send_links(self)),
                 ("attendance alerts", lambda chats: attendance_teams.send_alerts(self)),
                 ("new website enquiries", lambda chats: website_teams.send_new(self)),
+                ("supplier quotes", lambda chats: quotewatch_teams.send_pending(self)),
                 ("refresh work", self._refresh_work), ("notes", self._update_notes),
                 ("morning brief", self._morning_briefs), ("due check-ins", self._due_check_ins),
                 ("daily asks", bound(jobs.daily_asks)), ("team briefs", bound(jobs.team_briefs)),
