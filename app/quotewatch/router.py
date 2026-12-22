@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import get_settings
 from app.core.db import get_session, get_session_factory
 from app.mailwatch.router import SuperAdmin
+from app.models.itsupport import ITSupportSent
 from app.models.quotewatch import QuoteAsk, QuoteMail
 from app.models.team import Team
 from app.models.user import User
@@ -106,6 +107,9 @@ class SettingsOut(BaseModel):
     #: To choose from: every active person, and the teams.
     people_options: list[PersonOut] = Field(default_factory=list)
     team_options: list[TeamOut] = Field(default_factory=list)
+    #: Whose IT Support chats the page shows: everybody sent a quote, and
+    #: everybody the setting sends them to now.
+    chat_people: list[PersonOut] = Field(default_factory=list)
     #: How many mails of each kind are kept.
     counts: dict[str, int]
     look_back: LookBackState | None
@@ -256,6 +260,12 @@ async def _settings_out(session: AsyncSession) -> SettingsOut:
     heard = await teams.heard_by_it_support(session)
     told = [*chosen, *(owners if how.to_owner else [])]
     unheard = [e for e in dict.fromkeys(told) if heard and e not in heard]
+    were_sent = (await session.scalars(
+        select(ITSupportSent.email).where(ITSupportSent.kind == teams.KIND).distinct()
+    )).all()
+    chat_people = sorted(
+        {str(e).lower() for e in were_sent if e} | {e for e in told if not heard or e in heard},
+        key=lambda e: name_of.get(e, e).lower())
     first = how.people[0] if how.people else ""
     return SettingsOut(
         enabled=row.enabled, use_model=row.use_model, team_slug=row.team_slug,
@@ -275,6 +285,7 @@ async def _settings_out(session: AsyncSession) -> SettingsOut:
         ),
         people_options=[PersonOut(email=e, name=n) for e, n in name_of.items()],
         team_options=[TeamOut(slug=t.slug, name=t.name) for t in all_teams],
+        chat_people=[PersonOut(email=e, name=name_of.get(e, e)) for e in chat_people],
         counts={str(k): int(v) for k, v in counts.items()},
         look_back=_look_back_state, max_look_back_days=service.MAX_BACKFILL_DAYS,
     )
