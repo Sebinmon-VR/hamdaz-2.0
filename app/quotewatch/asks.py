@@ -12,8 +12,10 @@ Decided with the user the same day:
 * **Asked at each new quote**, listing every quote read for the task so far,
   cheapest marked. A newer ask for the task replaces the open one.
 * **The margin is always asked.** A yes without one gets "what margin?".
-* **While testing** (``teams.TEST_ONLY``) only the tester (``send_to``) is
-  asked, about everybody's quotes, and the costing is made in their name.
+* **Everybody sent the quote is asked** (``delivery``): the person it is
+  for and any chosen people, each in their own chat; the costing is made in
+  the name of whoever says yes, and a second yes for the task is told the
+  first one's draft exists (costing.py).
 
 The reply is read by rules ("yes 1 at 15%", "2 12%", "no", "wait"); what
 they don't read is left to the chat as usual.
@@ -256,7 +258,14 @@ def prices_block(
 
 
 async def ask(
-    w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[str, str], waiting: int = 0
+    w: ITSupportWorker,
+    row: QuoteMail,
+    *,
+    target: str,
+    names: dict[str, str],
+    waiting: int = 0,
+    owner_told: bool = False,
+    owner_left_out: bool = False,
 ) -> bool:
     """Send the quote's message with the costing question, and keep the ask.
     False when there is nothing to offer (the caller sends the plain notice)."""
@@ -281,6 +290,8 @@ async def ask(
         prices=prices_block(options, proposed, others=len(every) - count),
         waiting=waiting,
         asking=True,
+        owner_told=owner_told,
+        owner_left_out=owner_left_out,
     )
     email, _ = teams.recipient(row, names=names)
     chat_id = await teams._chat_id(w, target)
@@ -288,7 +299,13 @@ async def ask(
     async with w._factory() as session:
         await session.execute(
             update(QuoteAsk)
-            .where(QuoteAsk.item_id == row.matched_item_id, QuoteAsk.state.in_((*OPEN, WAITING)))
+            .where(
+                QuoteAsk.item_id == row.matched_item_id,
+                # Each person's own question: Haleema's is not replaced by
+                # the copy a chosen person is sent.
+                QuoteAsk.asked_to == target.lower(),
+                QuoteAsk.state.in_((*OPEN, WAITING)),
+            )
             .values(state=REPLACED)
         )
         # An older question they never answered (the queue moved on after

@@ -4,17 +4,18 @@ Runs in the IT Support worker's background round (once a minute): that
 worker holds the Teams sign-in and the one-machine lease, so only one process
 anywhere sends.
 
-* **To one person while testing** (the user, 2026-12-21: "as of now just send
-  the result to my teams chat"): ``QuoteWatchSettings.send_to``. The message
-  says whose task it is and who it would go to; that person is not told.
-  ``TEST_ONLY`` is the switch, in code.
-* **One quote at a time** (the user, 2026-12-22, after a look back sent
-  sixteen at once: "it is showing many result at once … then only i can chat
-  and create the quote"). The next quote goes only when the one shown is dealt
-  with: its costing question answered, or "next". A notice with nothing to
-  answer and nothing behind it holds nothing. Each message says how many wait.
-* **Each quote once, ever** — the ``itsupport_sent`` ledger and the row's own
-  ``teams_sent_at``: a redeploy never repeats one.
+* **Who gets it** is set on the page (``delivery.py``): the chosen people
+  only (testing; the user, 2026-12-21: "as of now just send the result to my
+  teams chat"), the person each quote is for, or both. Somebody who is not
+  the person it is for is told whose it is, and whether that person got it.
+* **One quote at a time, per person** (the user, 2026-12-22, after a look
+  back sent sixteen at once: "it is showing many result at once … then only i
+  can chat and create the quote"). A person's next quote goes only when the
+  one they were shown is dealt with: its costing question answered, or
+  "next". A notice with nothing to answer and nothing behind it holds nothing.
+  Each message says how many wait.
+* **Each quote once per person, ever** — the ``itsupport_sent`` ledger: a
+  redeploy never repeats one.
 * Only rows from the last ``FRESH``: nothing old is sent because a deploy
   found it unsent.
 * **A quote for a found task, its prices read** (``offers``): the message
@@ -35,14 +36,15 @@ from typing import TYPE_CHECKING, Any, Final
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 
 from app.itsupport import activity
 from app.itsupport.graph import GraphError, NotConnectedError
+from app.models.itsupport import ITSupportSent, ITSupportSettings
 from app.models.quotewatch import QuoteAsk, QuoteMail, QuoteWatchSettings
 from app.models.user import User
-from app.quotewatch import asks, offers
+from app.quotewatch import asks, delivery, offers
 from app.quotewatch.classify import QUOTE
 
 if TYPE_CHECKING:
@@ -50,8 +52,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("hamdaz.quotewatch.teams")
 
-#: While True, every message goes to ``send_to`` and nobody else.
-TEST_ONLY: Final = True
 FRESH: Final = timedelta(days=2)
 #: How long a found quote's message waits for its prices to be read, counted
 #: from when it was last touched (a ticked check marks an older row too).
@@ -60,8 +60,6 @@ READ_WAIT: Final = timedelta(minutes=20)
 HOLD: Final = timedelta(hours=24)
 RETRY_SECONDS: Final = 600.0
 KIND: Final = "quote_watch"
-#: The ledger key that says the quote shown was dealt with.
-DONE: Final = "quote-watch-done:"
 GULF: Final = ZoneInfo("Asia/Dubai")
 CLOSED: Final = frozenset({"completed", "closed", "cancelled", "submitted"})
 
@@ -143,9 +141,10 @@ def recipient(row: QuoteMail, *, names: dict[str, str]) -> tuple[str, str]:
     return email, names.get(email) or _first(email)
 
 
-def _testing(row: QuoteMail, names: dict[str, str], to: str | None) -> bool:
+def _someone_else(row: QuoteMail, names: dict[str, str], to: str | None) -> bool:
+    """The reader is not the person the quote is for (a chosen person)."""
     email, _ = recipient(row, names=names)
-    return bool(TEST_ONLY and to and email and to.lower() != email)
+    return bool(to and email and to.lower() != email)
 
 
 def no_costing(row: QuoteMail) -> str | None:
@@ -166,15 +165,17 @@ def no_costing(row: QuoteMail) -> str | None:
 
 
 def message(row: QuoteMail, *, names: dict[str, str], to: str | None = None,
-            prices: list[str] | None = None, waiting: int = 0, asking: bool = False) -> str:
+            prices: list[str] | None = None, waiting: int = 0, asking: bool = False,
+            owner_told: bool = False, owner_left_out: bool = False) -> str:
     """What the reader gets, in blocks: the supplier's mail (who, subject,
     when, files), the task, the prices and question when there are any, then
-    the queue and the test note. ``to`` is who actually gets it (the tester
-    while ``TEST_ONLY``): no greeting then, and the mail link only when it
-    opens for them."""
+    the queue and whose quote it is. ``to`` is who actually gets it: somebody
+    other than the person it is for gets no greeting, a note saying whether
+    that person was sent it too (``owner_told``), and the mail link only when
+    it opens for them."""
     task = row.task or {}
     email, name = recipient(row, names=names)
-    testing = _testing(row, names, to)
+    testing = _someone_else(row, names, to)
     greet = _first(email) or _first(name)
     head = []
     if greet and not testing:
@@ -216,8 +217,13 @@ def message(row: QuoteMail, *, names: dict[str, str], to: str | None = None,
         foot.append(f"{more} Answer this one, or reply <b>next</b> to skip it." if asking
                     else f"{more} Reply <b>next</b> for the next one.")
     if testing:
-        foot.append(f"Test: only you get this; it would go to {_e(name)}."
-                    + (" A costing you make goes in your name." if asking else ""))
+        if owner_told:
+            told = f"A copy: {_e(name)} gets this too."
+        elif owner_left_out:
+            told = f"{_e(name)} is not sent quotes: managers and super users aren't."
+        else:
+            told = f"Only the chosen people get this; {_e(name)} is not told."
+        foot.append(told + (" A costing you make goes in your name." if asking else ""))
     if foot:
         blocks.append([f"<i>{line}</i>" for line in foot])
     return "<br><br>".join("<br>".join(block) for block in blocks if block)
@@ -232,14 +238,17 @@ async def _chat_id(w: ITSupportWorker, email: str) -> str:
     return chat_id
 
 
-# ── one at a time ───────────────────────────────────────────────────
+# ── one at a time, per person ───────────────────────────────────────
+
+#: The ledger is read this far back: a quote's life (FRESH) and its hold.
+LEDGER_SPAN: Final = FRESH + HOLD + timedelta(days=1)
 
 
-def _waiting(now: datetime) -> tuple[Any, ...]:
-    """Found, to be told, not sent, recent, and not still being read."""
+def _ready(now: datetime) -> tuple[Any, ...]:
+    """Found, to be told, recent, and not still being read."""
     return (
         QuoteMail.kind == QUOTE, QuoteMail.notify.is_(True),
-        QuoteMail.teams_sent_at.is_(None), QuoteMail.created_at >= now - FRESH,
+        QuoteMail.created_at >= now - FRESH,
         # Its prices still being read: it waits for them (the costing
         # question needs them), but not for ever.
         or_(QuoteMail.offer_state.is_distinct_from(offers.PENDING),
@@ -247,110 +256,152 @@ def _waiting(now: datetime) -> tuple[Any, ...]:
     )
 
 
-async def shown(session: Any, email: str) -> QuoteMail | None:
-    """The quote last sent to them, while it can still hold the next."""
-    return await session.scalar(
-        select(QuoteMail)
-        .where(QuoteMail.teams_to == email.lower(),
-               QuoteMail.teams_sent_at >= datetime.now(UTC) - HOLD)
-        .order_by(QuoteMail.teams_sent_at.desc())
-        .limit(1)
-    )
+async def heard_by_it_support(session: Any) -> set[str]:
+    """Whose chats IT Support reads (its people, on the IT Support agent page)."""
+    row = await session.get(ITSupportSettings, 1)
+    return {str(p.get("email") or "").lower() for p in (row.people or [])} if row else set()
 
 
-async def _dealt_with(w: ITSupportWorker, row: QuoteMail) -> bool:
-    return await w._sent.seen(f"{DONE}{row.id}")
+async def _ledger(session: Any, now: datetime) -> delivery.Sent:
+    """Who was sent which quote, and who dealt with it, from the ledger."""
+    rows = (await session.execute(
+        select(ITSupportSent.key, ITSupportSent.email, ITSupportSent.sent_at)
+        .where(ITSupportSent.kind == KIND, ITSupportSent.sent_at >= now - LEDGER_SPAN)
+    )).all()
+    return delivery.Sent.of([(r[0], r[1], r[2]) for r in rows])
+
+
+def _sent_key(row_id: Any, email: str) -> str:
+    return f"{delivery.SENT}{row_id}:{email.lower()}"
+
+
+def _done_key(row_id: Any, email: str) -> str:
+    return f"{delivery.DONE}{row_id}:{email.lower()}"
 
 
 async def _mark_dealt_with(w: ITSupportWorker, row_id: Any, email: str) -> None:
-    await w._sent.mark(f"{DONE}{row_id}", email=email, kind=KIND, detail={"mail": str(row_id)})
+    await w._sent.mark(_done_key(row_id, email), email=email.lower(), kind=KIND,
+                       detail={"mail": str(row_id)})
+
+
+async def holding(w: ITSupportWorker, email: str) -> str | None:
+    """The quote this person was shown and has not dealt with, if any."""
+    assert w._factory is not None
+    now = datetime.now(UTC)
+    async with w._factory() as session:
+        sent = await _ledger(session, now)
+    return sent.holding(email.lower(), since=now - HOLD)
 
 
 async def settle(w: ITSupportWorker, email: str) -> None:
-    """The quote they were shown is dealt with: the next one may go."""
+    """The quote they were shown is dealt with: their next one may go."""
     if w._factory is None:
         return
-    async with w._factory() as session:
-        row = await shown(session, email)
-    if row is not None:
-        await _mark_dealt_with(w, row.id, email.lower())
+    row_id = await holding(w, email)
+    if row_id is not None:
+        await _mark_dealt_with(w, row_id, email)
 
 
 async def next_please(w: ITSupportWorker, chat: Chat, words: str) -> bool:
-    """ "next" (or "ok", "got it") to a notice that holds the queue: the next
-    quote goes. True when it was that; False leaves the words to the chat."""
+    """ "next" (or "ok", "got it") to a notice that holds their queue: their
+    next quote goes. True when it was that; False leaves the words to the chat."""
     if w._factory is None or not NEXT.match(words or ""):
         return False
     try:
-        async with w._factory() as session:
-            row = await shown(session, chat.email)
+        row_id = await holding(w, chat.email)
     except SQLAlchemyError:
         return False
-    if row is None or await _dealt_with(w, row):
+    if row_id is None:
         return False
-    await _mark_dealt_with(w, row.id, chat.email.lower())
-    if not await send_pending(w):
+    await _mark_dealt_with(w, row_id, chat.email)
+    if not await send_pending(w, only=chat.email):
         await w._say(chat, "That was the last one. I'll message you when the next quote comes in.")
     return True
 
 
-async def send_pending(w: ITSupportWorker) -> bool:
-    """The next quote found and not yet sent, to ``send_to``, unless the one
-    shown before is still waiting on them. True when one was sent."""
+async def send_pending(w: ITSupportWorker, *, only: str | None = None) -> bool:
+    """Each person's next quote, unless the one they were shown before is
+    still waiting on them; ``only`` for just this person's. True when one was
+    sent."""
     if w._factory is None or not w.me_id:
         return False
     async with _sending:
-        return await _send_next(w)
+        return await _send_round(w, only=(only or "").lower() or None)
 
 
-async def _send_next(w: ITSupportWorker) -> bool:
+async def _send_round(w: ITSupportWorker, *, only: str | None) -> bool:
     global _table_missing_logged
     assert w._factory is not None
     now = datetime.now(UTC)
     try:
         async with w._factory() as session:
             config = await session.get(QuoteWatchSettings, 1)
-            target = (config.send_to if config else "").strip().lower()
-            if not target:
+            if config is None:
                 return False
-            row = await session.scalar(
-                select(QuoteMail).where(*_waiting(now))
-                .order_by(QuoteMail.received_at.asc().nulls_last()).limit(1))
-            if row is None:
+            how = delivery.read(config)
+            chosen = await delivery.chosen_emails(session, how) if how.to_chosen else []
+            skip = await delivery.left_out(session, config.team_slug) if how.to_owner else set()
+            rows = list((await session.scalars(
+                select(QuoteMail).where(*_ready(now))
+                .order_by(QuoteMail.received_at.asc().nulls_last()).limit(300)
+            )).all())
+            if not rows:
                 return False
-            last = await shown(session, target)
-            waiting = int(await session.scalar(
-                select(func.count()).select_from(QuoteMail).where(*_waiting(now))) or 1) - 1
+            sent = await _ledger(session, now)
             people = (await session.scalars(select(User).where(User.email.is_not(None)))).all()
             names = {u.email.lower(): (u.display_name or u.email) for u in people}
+            heard = await heard_by_it_support(session)
     except ProgrammingError:
-        # The tables are not there yet: the migration has not been run.
+        # A table or column is not there yet: a migration has not been run.
         if not _table_missing_logged:
-            logger.warning("quote watch: its tables are missing (migration b5d8e2f4a1c7 not run)")
+            logger.warning("quote watch: the database is behind the code (a migration not run)")
             _table_missing_logged = True
         return False
-    if last is not None and not await _dealt_with(w, last):
-        return False
-    if time.monotonic() - _failed_at.get(target, -RETRY_SECONDS) < RETRY_SECONDS:
-        return False
-    return await _send(w, row, target=target, names=names, waiting=waiting)
+    # Each person's queue, oldest first: the quotes going to them not sent yet.
+    queues: dict[str, list[tuple[QuoteMail, bool, bool]]] = {}
+    for row in rows:
+        owner, _ = recipient(row, names=names)
+        to = delivery.recipients(row, how, chosen=chosen, owner=owner, skip=skip)
+        owner_told = bool(owner) and owner in to
+        left_out = bool(owner) and owner in skip
+        for person in to:
+            # Somebody IT Support doesn't read could never answer: they get
+            # nothing until they are added on the IT Support agent page.
+            if heard and person not in heard:
+                continue
+            if (str(row.id), person) not in sent.sent:
+                queues.setdefault(person, []).append((row, owner_told, left_out))
+    any_sent = False
+    for person, queue in queues.items():
+        if only is not None and person != only:
+            continue
+        if sent.holding(person, since=now - HOLD) is not None:
+            continue
+        if time.monotonic() - _failed_at.get(person, -RETRY_SECONDS) < RETRY_SECONDS:
+            continue
+        row, owner_told, left_out = queue[0]
+        any_sent |= await _send(w, row, target=person, names=names, waiting=len(queue) - 1,
+                                owner_told=owner_told, owner_left_out=left_out)
+    return any_sent
 
 
 async def _send(w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[str, str],
-                waiting: int = 0) -> bool:
+                waiting: int = 0, owner_told: bool = False, owner_left_out: bool = False) -> bool:
     """False when Teams refused: it waits for the retry."""
     assert w._factory is not None
-    key = f"quote-watch:{row.id}"
+    key = _sent_key(row.id, target)
     asked = False
     if not await w._sent.seen(key):
         try:
             # A found task with prices read: the message asks about the
             # costing too (asks.py). Otherwise the plain notice.
             asked = (row.matched_item_id is not None and row.offer_state == offers.READ
-                     and await asks.ask(w, row, target=target, names=names, waiting=waiting))
+                     and await asks.ask(w, row, target=target, names=names, waiting=waiting,
+                                        owner_told=owner_told, owner_left_out=owner_left_out))
             if not asked:
                 await w._graph.send(await _chat_id(w, target),
-                                    message(row, names=names, to=target, waiting=waiting))
+                                    message(row, names=names, to=target, waiting=waiting,
+                                            owner_told=owner_told, owner_left_out=owner_left_out))
                 # A question they left unanswered (the hold ran out) no
                 # longer takes their "ok": it waits for its task's next quote.
                 async with w._factory() as session:
@@ -364,7 +415,8 @@ async def _send(w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[
         except (GraphError, httpx.HTTPError, KeyError, SQLAlchemyError) as exc:
             _failed_at[target] = time.monotonic()
             _chat_ids.pop(target, None)
-            logger.warning("quote watch: Teams message for %s could not be sent: %s", row.id, exc)
+            logger.warning("quote watch: Teams message for %s to %s could not be sent: %s",
+                           row.id, target, exc)
             return False
         _failed_at.pop(target, None)
         detail = {"key": key, "mail": str(row.id), "supplier": row.supplier,
@@ -375,12 +427,14 @@ async def _send(w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[
         logger.info("quote watch: quote %s sent to %s (%d waiting)", row.id, target, waiting)
     async with w._factory() as session:
         stored = await session.get(QuoteMail, row.id)
-        if stored is not None and stored.teams_sent_at is None:
-            stored.teams_sent_at = datetime.now(UTC)
-            stored.teams_to = target
+        if stored is not None:
+            stored.teams_sent_at = stored.teams_sent_at or datetime.now(UTC)
+            told = [p for p in (stored.teams_to or "").split(",") if p]
+            if target not in told and len(",".join([*told, target])) <= 320:
+                stored.teams_to = ",".join([*told, target])
             await session.commit()
-    # A notice with no question and nobody behind it holds nothing: a quote
-    # found later goes when it comes.
+    # A notice with no question and nothing behind it holds nothing: their
+    # next quote goes when it comes.
     if not asked and waiting == 0:
         await _mark_dealt_with(w, row.id, target)
     return True

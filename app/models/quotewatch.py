@@ -58,6 +58,17 @@ class QuoteWatchSettings(Base, Timestamped):
         String(320), default="sebin@hamdaz.com", server_default=text("'sebin@hamdaz.com'"),
         nullable=False,
     )
+    #: Who gets each quote in Teams (the user, 2026-12-22: "a switch ... add
+    #: the teams or specific users ... or a hybrid option like if i need to
+    #: see also the result"): ``{"mode": "chosen" | "owner" | "both",
+    #: "people": [email], "teams": [slug], "owners_from": iso}``. ``chosen``
+    #: is the chosen people only (testing); ``owner`` the person each quote is
+    #: for; ``both`` the two. Owners get only quotes the watch found after
+    #: ``owners_from``. Empty: the chosen person is ``send_to``. See
+    #: app/quotewatch/teams.py.
+    delivery: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False
+    )
     #: Mail received before this is not read by the loop (a backfill can).
     watch_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     #: Each mailbox's delta link: ``{mailbox: link}``.

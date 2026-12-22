@@ -1,7 +1,8 @@
 """Quote watch, for super admins: on or off, a look back, what was found.
 
-The page is Admin > Quote watch; the results go to Teams (``send_to``). Read
-only towards the mailboxes (see ``app.quotewatch.mailbox``).
+The page is Admin > Quote watch; the results go to Teams, to whoever the
+page says (``app.quotewatch.delivery``). Read only towards the mailboxes (see
+``app.quotewatch.mailbox``).
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -21,8 +22,9 @@ from app.core.config import get_settings
 from app.core.db import get_session, get_session_factory
 from app.mailwatch.router import SuperAdmin
 from app.models.quotewatch import QuoteAsk, QuoteMail
+from app.models.team import Team
 from app.models.user import User
-from app.quotewatch import offers, service, teams
+from app.quotewatch import delivery, offers, service, teams
 from app.quotewatch.mailbox import ReadOnlyMailbox
 
 logger = logging.getLogger("hamdaz.quotewatch")
@@ -62,6 +64,28 @@ class PersonOut(BaseModel):
     name: str
 
 
+class TeamOut(BaseModel):
+    slug: str
+    name: str
+
+
+class DeliveryOut(BaseModel):
+    """Who gets each quote in Teams (app/quotewatch/delivery.py)."""
+
+    mode: Literal["chosen", "owner", "both"]
+    people: list[PersonOut] = Field(default_factory=list)
+    teams: list[TeamOut] = Field(default_factory=list)
+    #: Owners get only quotes found after this.
+    owners_from: datetime | None = None
+    #: The team's members who get the quotes for their own tasks ("Each
+    #: person"), and the ones who don't: its manager, managers, super users.
+    owners: list[PersonOut] = Field(default_factory=list)
+    left_out: list[PersonOut] = Field(default_factory=list)
+    #: Who would get quotes but whose chat IT Support doesn't read (not in its
+    #: people, on the IT Support agent page): sent nothing until added.
+    unheard: list[PersonOut] = Field(default_factory=list)
+
+
 class SettingsOut(BaseModel):
     enabled: bool
     use_model: bool
@@ -76,9 +100,12 @@ class SettingsOut(BaseModel):
     members: list[PersonOut] = Field(default_factory=list)
     #: Who gets the Teams messages now, by name.
     send_to_name: str | None = None
-    #: While testing, every message goes to ``send_to`` only; after it, each
-    #: goes to the person whose task the quote is for.
+    #: Only the chosen people get the quotes (testing).
     test_only: bool = True
+    delivery: DeliveryOut | None = None
+    #: To choose from: every active person, and the teams.
+    people_options: list[PersonOut] = Field(default_factory=list)
+    team_options: list[TeamOut] = Field(default_factory=list)
     #: How many mails of each kind are kept.
     counts: dict[str, int]
     look_back: LookBackState | None
@@ -88,6 +115,11 @@ class SettingsOut(BaseModel):
 class SettingsIn(BaseModel):
     enabled: bool | None = None
     use_model: bool | None = None
+    #: Who gets each quote: the chosen people, the person it is for, or both.
+    send_mode: Literal["chosen", "owner", "both"] | None = None
+    #: The chosen people (emails) and teams (slugs); given, they replace the list.
+    send_people: list[str] | None = Field(default=None, max_length=50)
+    send_teams: list[str] | None = Field(default=None, max_length=20)
 
 
 class LookBackIn(BaseModel):
@@ -187,7 +219,8 @@ class MailOut(BaseModel):
 
 #: The page says this, not "server error", until the migration is run.
 NOT_MIGRATED = (
-    "The quote watch's tables are not in the database yet: migration b5d8e2f4a1c7 has to be run."
+    "The quote watch's tables are not up to date in the database: a migration has to be run "
+    "(the newest is e8b3c6f1a2d4)."
 )
 
 
@@ -205,16 +238,43 @@ async def _settings_out(session: AsyncSession) -> SettingsOut:
     counts = dict((await session.execute(
         select(QuoteMail.kind, func.count()).group_by(QuoteMail.kind)
     )).all())
-    target = await session.scalar(
-        select(User).where(func.lower(User.email) == (row.send_to or "").strip().lower())
-    )
+    everyone = (await session.scalars(
+        select(User).where(User.is_active.is_(True), User.email.is_not(None))
+        .order_by(User.display_name)
+    )).all()
+    name_of = {u.email.lower(): (u.display_name or u.email) for u in everyone}
+    all_teams = (await session.scalars(
+        select(Team).where(Team.archived_at.is_(None)).order_by(Team.name)
+    )).all()
+    team_name = {t.slug: t.name for t in all_teams}
+    how = delivery.read(row)
+    chosen = await delivery.chosen_emails(session, how) if how.to_chosen else []
+    skip = await delivery.left_out(session, row.team_slug)
+    team = [u.email.lower() for u in people]
+    owners = [e for e in team if e not in skip]
+    # Whose chats IT Support reads: anybody else is sent nothing (teams.py).
+    heard = await teams.heard_by_it_support(session)
+    told = [*chosen, *(owners if how.to_owner else [])]
+    unheard = [e for e in dict.fromkeys(told) if heard and e not in heard]
+    first = how.people[0] if how.people else ""
     return SettingsOut(
         enabled=row.enabled, use_model=row.use_model, team_slug=row.team_slug,
-        send_to=row.send_to, watch_from=row.watch_from, last_read_at=row.last_read_at,
+        send_to=first or row.send_to, watch_from=row.watch_from, last_read_at=row.last_read_at,
         last_error=row.last_error, mailboxes=[u.email.lower() for u in people],
         members=[PersonOut(email=u.email.lower(), name=u.display_name or u.email) for u in people],
-        send_to_name=(target.display_name if target is not None else None),
-        test_only=teams.TEST_ONLY,
+        send_to_name=name_of.get(first) if first else None,
+        test_only=how.mode == delivery.CHOSEN,
+        delivery=DeliveryOut(
+            mode=how.mode,
+            people=[PersonOut(email=e, name=name_of.get(e, e)) for e in how.people],
+            teams=[TeamOut(slug=t, name=team_name.get(t, t)) for t in how.teams],
+            owners_from=how.owners_from,
+            owners=[PersonOut(email=e, name=name_of.get(e, e)) for e in owners],
+            left_out=[PersonOut(email=e, name=name_of.get(e, e)) for e in team if e in skip],
+            unheard=[PersonOut(email=e, name=name_of.get(e, e)) for e in unheard],
+        ),
+        people_options=[PersonOut(email=e, name=n) for e, n in name_of.items()],
+        team_options=[TeamOut(slug=t.slug, name=t.name) for t in all_teams],
         counts={str(k): int(v) for k, v in counts.items()},
         look_back=_look_back_state, max_look_back_days=service.MAX_BACKFILL_DAYS,
     )
@@ -227,12 +287,36 @@ async def read(admin: SuperAdmin, session: Session) -> SettingsOut:
     return out
 
 
-@router.patch("", response_model=SettingsOut, summary="Switch it on or off")
+@router.patch("", response_model=SettingsOut,
+              summary="Switch it on or off; who gets the quotes")
 async def change(body: SettingsIn, admin: SuperAdmin, session: Session) -> SettingsOut:
-    await service.update_settings(
-        session, actor_id=admin.id, enabled=body.enabled, use_model=body.use_model
-    )
-    await session.commit()
+    people = teams_in = None
+    if body.send_people is not None:
+        people = [e.strip().lower() for e in body.send_people if e.strip()]
+        known = set((await session.scalars(
+            select(func.lower(User.email))
+            .where(func.lower(User.email).in_(people), User.is_active.is_(True))
+        )).all())
+        if missing := [e for e in people if e not in known]:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"No active person with the address {', '.join(missing)}.")
+    if body.send_teams is not None:
+        teams_in = [t.strip() for t in body.send_teams if t.strip()]
+        known = set((await session.scalars(
+            select(Team.slug).where(Team.slug.in_(teams_in), Team.archived_at.is_(None))
+        )).all())
+        if missing := [t for t in teams_in if t not in known]:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"No team {', '.join(missing)}.")
+    try:
+        await service.update_settings(
+            session, actor_id=admin.id, enabled=body.enabled, use_model=body.use_model,
+            send_mode=body.send_mode, send_people=people, send_teams=teams_in,
+        )
+        await session.commit()
+    except ProgrammingError as exc:
+        await session.rollback()
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, NOT_MIGRATED) from exc
     return await _out(session)
 
 

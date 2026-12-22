@@ -79,9 +79,15 @@ async def members(session: AsyncSession, team_slug: str) -> list[User]:
 
 
 async def update_settings(
-    session: AsyncSession, *, actor_id: Any, enabled: bool | None, use_model: bool | None
+    session: AsyncSession, *, actor_id: Any, enabled: bool | None, use_model: bool | None,
+    send_mode: str | None = None, send_people: list[str] | None = None,
+    send_teams: list[str] | None = None,
 ) -> QuoteWatchSettings:
-    """Switching on starts from now: the loop does not read what came before."""
+    """Switching on starts from now: the loop does not read what came before.
+    Sending to the people quotes are for starts from now too: they are sent
+    only quotes found after it (``owners_from``), never the backlog."""
+    from app.quotewatch import delivery
+
     row = await get_settings(session)
     if enabled is not None and enabled != row.enabled:
         row.enabled = enabled
@@ -90,6 +96,18 @@ async def update_settings(
             row.cursors = {}
     if use_model is not None:
         row.use_model = use_model
+    if send_mode is not None or send_people is not None or send_teams is not None:
+        was = delivery.read(row)
+        mode = send_mode if send_mode in delivery.MODES else was.mode
+        owners_from = was.owners_from
+        if mode in (delivery.OWNER, delivery.BOTH) and not was.to_owner:
+            owners_from = datetime.now(UTC)
+        row.delivery = {
+            "mode": mode,
+            "people": list(dict.fromkeys(send_people if send_people is not None else was.people)),
+            "teams": list(dict.fromkeys(send_teams if send_teams is not None else was.teams)),
+            "owners_from": owners_from.isoformat() if owners_from else None,
+        }
     row.updated_by_id = actor_id
     return row
 
