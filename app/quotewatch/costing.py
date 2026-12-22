@@ -456,6 +456,7 @@ async def build(w: ITSupportWorker, ask_id: uuid.UUID, chat: Chat, user_id: uuid
         await w._say(
             chat, f"I couldn't make the costing: {_e(why)}. Nothing was sent for approval."
         )
+        await asks._then_next(w, chat)
         return
     async with w._factory() as session:
         row = await session.get(QuoteAsk, ask_id)
@@ -498,3 +499,5 @@ async def build(w: ITSupportWorker, ask_id: uuid.UUID, chat: Chat, user_id: uuid
         ask_id,
         chat.email,
     )
+    # The costing is in the chat: the next quote waiting may go.
+    await asks._then_next(w, chat)

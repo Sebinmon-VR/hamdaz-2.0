@@ -212,7 +212,9 @@ class MailReader(GraphMailer):
 
         payload = await self._graph(
             f"{GRAPH_BASE}/users/{mailbox}/messages/{message_id}/attachments",
-            {"$select": "id,name,contentType,size,isInline,@odata.type"},
+            # ``@odata.type`` comes back on every entry anyway; asking for it
+            # in $select is a 400 ("not valid in a $select"), seen 2026-12-22.
+            {"$select": "id,name,contentType,size,isInline"},
         )
         out: list[tuple[str, str | None, bytes]] = []
         for entry in payload.get("value", []):

@@ -70,9 +70,28 @@ def _domain(email: str | None) -> str:
     return (email or "").rpartition("@")[2].lower()
 
 
-async def options_for(session, item_id: str) -> list[dict[str, Any]]:
-    """Every quote read for the task, one option per priced file, oldest
-    first. A supplier who sent again counts once: their newest mail."""
+_REPLY: Final = re.compile(r"^\s*((re|fw|fwd|aw|sv)\s*:\s*)+", re.I)
+_TAGGED: Final = re.compile(r"\[[^\]]*\]")
+#: "QUAE00499039 for RE: RFP – …": a supplier's own number put in front.
+_THEIR_NUMBER: Final = re.compile(r"^\s*[a-z]*\d[\w/-]*\s+for\s+", re.I)
+
+
+def rfq_key(subject: str | None) -> str:
+    """Which RFQ a quote answers, from its subject: one task can carry several
+    ("RFQ.8180.CP-Belden", "RFQ.8180.CP-Moxa", "RFQ.8180.CP-HPE" are three
+    lots of 6000158180), and only quotes for the same one are compared.
+    "RE: FW: RFP - RS Stock Nos. / 5881 - [Quotation 02-22281/2026]" and
+    "RFP - RS Stock Nos. / 5881" are the same RFQ."""
+    text = _TAGGED.sub(" ", subject or "")
+    for _ in range(3):
+        text = _THEIR_NUMBER.sub("", _REPLY.sub("", text))
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+async def options_for(session, item_id: str, *, rfq: str | None = None) -> list[dict[str, Any]]:
+    """The quotes read for the task (for one RFQ of it, given ``rfq``), one
+    option per priced file, oldest first. A supplier who sent again counts
+    once: their newest mail."""
     rows = list(
         (
             await session.scalars(
@@ -86,6 +105,8 @@ async def options_for(session, item_id: str) -> list[dict[str, Any]]:
             )
         ).all()
     )
+    if rfq:
+        rows = [row for row in rows if rfq_key(row.subject) == rfq]
     newest: dict[str, QuoteMail] = {}
     for row in rows:
         newest[_domain(row.sender_email) or str(row.id)] = row
@@ -208,22 +229,44 @@ def question(options: list[dict[str, Any]], proposed: int | None) -> str:
     else:
         what, example = "from one of these", "yes 1 at 15%"
     return (
-        f"Shall I make the costing sheet {what}? Tell me the margin too, e.g. "
-        f"<b>{example}</b>, or <b>no</b>. It stays a draft: nothing goes for approval."
+        f"➜ Shall I make the costing sheet {what}? Reply <b>{example}</b> with your "
+        "margin, or <b>no</b>. It stays a draft: nothing goes for approval."
     )
 
 
 # ── asking ──────────────────────────────────────────────────────────
 
 
-async def ask(w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[str, str]) -> bool:
-    """Send the quote's notice with the costing question, and keep the ask.
+def prices_block(
+    options: list[dict[str, Any]], proposed: int | None, *, others: int = 0
+) -> list[str]:
+    """The prices part of the message: the quotes for this RFQ, checked and
+    compared, and the question."""
+    count = len(options)
+    lines = [
+        f"<b>{'Quotes for this RFQ so far' if count > 1 else 'Prices I read from it'}</b>",
+        *option_lines(options, proposed),
+    ]
+    if others:
+        lines.append(
+            f"<i>{others} quote{'s' if others != 1 else ''} for other RFQs of this task "
+            "not compared.</i>"
+        )
+    return [*lines, "", question(options, proposed)]
+
+
+async def ask(
+    w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[str, str], waiting: int = 0
+) -> bool:
+    """Send the quote's message with the costing question, and keep the ask.
     False when there is nothing to offer (the caller sends the plain notice)."""
     from app.quotewatch import teams
 
     assert w._factory is not None
+    rfq = rfq_key(row.subject)
     async with w._factory() as session:
-        options = await options_for(session, row.matched_item_id or "")
+        options = await options_for(session, row.matched_item_id or "", rfq=rfq or None)
+        every = await options_for(session, row.matched_item_id or "") if rfq else options
     if not options:
         return False
     zoho = getattr(getattr(w._app, "state", None), "zoho", None)
@@ -231,30 +274,29 @@ async def ask(w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[st
         await in_base(options, zoho)
     proposed = cheapest(options)
     count = len(options)
-    body = teams.message(row, names=names, to=target, test_line=False).split("<br>")
-    # The notice's first three lines (supplier, subject, whose task), then
-    # the quotes so far and the question, then the notice's details.
-    head, tail = body[:3], body[3:]
-    lines = [
-        *head,
-        f"<b>{'Quotes for this task so far' if count > 1 else 'What I read from it'}</b>",
-        *option_lines(options, proposed),
-        question(options, proposed),
-        *tail,
-    ]
-    email, name = teams.recipient(row, names=names)
-    if teams.TEST_ONLY and email and email != target.lower():
-        lines.append(
-            f"<i>Test: only you get this for now; it would go to {_e(name)}. "
-            "A costing you make goes in your name.</i>"
-        )
+    body = teams.message(
+        row,
+        names=names,
+        to=target,
+        prices=prices_block(options, proposed, others=len(every) - count),
+        waiting=waiting,
+        asking=True,
+    )
+    email, _ = teams.recipient(row, names=names)
     chat_id = await teams._chat_id(w, target)
-    sent = await w._graph.send(chat_id, "<br>".join(lines))
+    sent = await w._graph.send(chat_id, body)
     async with w._factory() as session:
         await session.execute(
             update(QuoteAsk)
             .where(QuoteAsk.item_id == row.matched_item_id, QuoteAsk.state.in_((*OPEN, WAITING)))
             .values(state=REPLACED)
+        )
+        # An older question they never answered (the queue moved on after
+        # teams.HOLD) waits for that task's next quote; a "yes" now is this one's.
+        await session.execute(
+            update(QuoteAsk)
+            .where(QuoteAsk.asked_to == target.lower(), QuoteAsk.state.in_(OPEN))
+            .values(state=WAITING)
         )
         session.add(
             QuoteAsk(
@@ -291,7 +333,7 @@ class Reply:
 _NO: Final = re.compile(
     r"^\s*(no|nope|nah|don'?t|do\s+not|skip|cancel|leave\s+it|not\s+now|stop)\b", re.I
 )
-_WAIT: Final = re.compile(r"\b(wait|later|hold\s+on|hold\s+it)\b", re.I)
+_WAIT: Final = re.compile(r"\b(wait|later|hold\s+on|hold\s+it|next)\b", re.I)
 _QUESTION: Final = re.compile(r"^\s*(what|why|how|which|who|when|where|is|are|does|did)\b", re.I)
 _YES: Final = re.compile(
     r"\b(yes|yeah|yep|yup|sure|ok(ay)?|go(\s+ahead)?|proceed|make\s+it|create|do\s+it|"
@@ -416,6 +458,17 @@ async def open_ask(w: ITSupportWorker, email: str, batch: list[dict[str, Any]]) 
     return next((r for r in rows if r.teams_message_id in replied), None) or rows[0]
 
 
+async def _then_next(w: ITSupportWorker, chat: Chat) -> None:
+    """The quote shown is dealt with: the next one waiting goes now."""
+    from app.quotewatch import teams
+
+    try:
+        await teams.settle(w, chat.email)
+        await teams.send_pending(w)
+    except Exception:  # noqa: BLE001 - the round sends it in a minute instead
+        logger.warning("quote watch: the next quote could not be sent now", exc_info=True)
+
+
 def _title(ask_row: QuoteAsk) -> str:
     return ((ask_row.task or {}).get("title") or ask_row.item_id)[:120]
 
@@ -429,18 +482,20 @@ async def answer(
     *,
     chat_busy_with_plan: bool,
 ) -> bool:
-    """Their message, read as the answer to an open costing question. True
-    when it was (and was acted on); False leaves it to the chat."""
-    from app.quotewatch import costing
+    """Their message, read as the answer to an open costing question, or as
+    "next" to a notice. True when it was (and was acted on); False leaves it
+    to the chat. Answered, the next quote waiting goes (one at a time)."""
+    from app.quotewatch import costing, teams
 
     if w._factory is None or not words:
         return False
     try:
         row = await open_ask(w, chat.email, batch)
+        if row is None:
+            # An "ok" to the chat's own plan is the plan's.
+            return not chat_busy_with_plan and await teams.next_please(w, chat, words)
     except Exception:  # noqa: BLE001 - the tables may not be there yet
         logger.debug("quote watch: no asks read", exc_info=True)
-        return False
-    if row is None:
         return False
     # The chat's own question waiting on a yes keeps it, unless they replied
     # to this question in Teams.
@@ -464,14 +519,16 @@ async def answer(
                 f"OK, I won't make the costing for <b>{title}</b>. "
                 "I'll ask again if another quote comes in for it.",
             )
+            await _then_next(w, chat)
             return True
         if reply.kind == "wait":
             stored.state = WAITING
             await session.commit()
             await w._say(
                 chat,
-                f"OK, I'll wait, and ask again when the next quote for <b>{title}</b> comes in.",
+                f"OK, I'll ask again when the next quote for <b>{title}</b> comes in.",
             )
+            await _then_next(w, chat)
             return True
         options = stored.options or []
         choice = (
