@@ -410,10 +410,22 @@ async def mails(
                 .order_by(QuoteAsk.created_at.asc())
             )).all():
                 latest[ask.item_id] = ask
+        # A quote whose task was not certain: asked which task, by the quote.
+        unsure = [str(r.id) for r in rows if not r.matched_item_id]
+        by_mail: dict[str, QuoteAsk] = {}
+        if unsure:
+            for ask in (await session.scalars(
+                select(QuoteAsk).where(QuoteAsk.result["mail"].astext.in_(unsure))
+                .order_by(QuoteAsk.created_at.asc())
+            )).all():
+                by_mail[str((ask.result or {}).get("mail"))] = ask
     except ProgrammingError as exc:
         await session.rollback()
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, NOT_MIGRATED) from exc
-    return [_mail_out(r, latest.get(r.matched_item_id or "")) for r in rows]
+    return [
+        _mail_out(r, latest.get(r.matched_item_id) if r.matched_item_id else by_mail.get(str(r.id)))
+        for r in rows
+    ]
 
 
 def _offer_out(offer: dict[str, Any]) -> OfferOut:

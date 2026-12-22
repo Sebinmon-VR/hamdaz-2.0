@@ -166,7 +166,8 @@ def no_costing(row: QuoteMail) -> str | None:
 
 def message(row: QuoteMail, *, names: dict[str, str], to: str | None = None,
             prices: list[str] | None = None, waiting: int = 0, asking: bool = False,
-            owner_told: bool = False, owner_left_out: bool = False) -> str:
+            owner_told: bool = False, owner_left_out: bool = False,
+            task_question: str | None = None, again: bool = False) -> str:
     """What the reader gets, in blocks: the supplier's mail (who, subject,
     when, files), the task, the prices and question when there are any, then
     the queue and whose quote it is. ``to`` is who actually gets it: somebody
@@ -178,7 +179,9 @@ def message(row: QuoteMail, *, names: dict[str, str], to: str | None = None,
     testing = _someone_else(row, names, to)
     greet = _first(email) or _first(name)
     head = []
-    if greet and not testing:
+    if again:
+        head.append("Here are its prices.")
+    elif greet and not testing:
         head.append(f"Hi {_e(greet)}, a supplier quote has come in.")
     head += [_from_line(row), f"<b>{_e((row.subject or '(no subject)')[:200])}</b>"]
     if mail := _mail_line(row, to):
@@ -201,7 +204,10 @@ def message(row: QuoteMail, *, names: dict[str, str], to: str | None = None,
             mine = not whose or _first(whose) in {_first(name), greet}
             owner = ("your" if not testing else f"{_e(name)}'s") if mine else f"{_e(whose)}'s"
             title = _e((closest.get("title") or "")[:160])
-            task_block = [f"Task: not sure. It may be {owner} task <b>{title}</b>: please check."]
+            status = str(closest.get("status") or "")
+            done = f" (marked {_e(status)})" if status.lower() in CLOSED else ""
+            check = "." if task_question else ": please check."
+            task_block = [f"Task: not sure. It may be {owner} task <b>{title}</b>{done}{check}"]
         else:
             task_block = ["Task: I couldn't tell which."]
         where = f"{_e(name)}'s inbox" if testing else "your inbox"
@@ -211,6 +217,8 @@ def message(row: QuoteMail, *, names: dict[str, str], to: str | None = None,
     blocks.append(task_block)
     if prices:
         blocks.append(prices)
+    elif task_question:
+        blocks.append([task_question])
     foot = []
     if waiting:
         more = f"{waiting} more quote{'s' if waiting != 1 else ''} waiting."
@@ -326,6 +334,11 @@ async def send_pending(w: ITSupportWorker, *, only: str | None = None) -> bool:
     if w._factory is None or not w.me_id:
         return False
     async with _sending:
+        try:
+            # A task confirmed in Teams: its costing question, once read.
+            await asks.follow_up(w)
+        except (GraphError, httpx.HTTPError, SQLAlchemyError):
+            logger.warning("quote watch: a confirmed quote's question could not go", exc_info=True)
         return await _send_round(w, only=(only or "").lower() or None)
 
 
@@ -395,9 +408,14 @@ async def _send(w: ITSupportWorker, row: QuoteMail, *, target: str, names: dict[
         try:
             # A found task with prices read: the message asks about the
             # costing too (asks.py). Otherwise the plain notice.
-            asked = (row.matched_item_id is not None and row.offer_state == offers.READ
-                     and await asks.ask(w, row, target=target, names=names, waiting=waiting,
-                                        owner_told=owner_told, owner_left_out=owner_left_out))
+            if row.matched_item_id is None:
+                # Not certain which task: asked for it, and whether to cost it.
+                asked = await asks.ask_task(w, row, target=target, names=names, waiting=waiting,
+                                            owner_told=owner_told, owner_left_out=owner_left_out)
+            else:
+                asked = (row.offer_state == offers.READ
+                         and await asks.ask(w, row, target=target, names=names, waiting=waiting,
+                                            owner_told=owner_told, owner_left_out=owner_left_out))
             if not asked:
                 await w._graph.send(await _chat_id(w, target),
                                     message(row, names=names, to=target, waiting=waiting,

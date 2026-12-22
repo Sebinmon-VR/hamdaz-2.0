@@ -19,6 +19,13 @@ Decided with the user the same day:
 
 The reply is read by rules ("yes 1 at 15%", "2 12%", "no", "wait"); what
 they don't read is left to the chat as usual.
+
+**When the task is not certain** (the user, 2026-12-22: "if it is not sure it
+can ask like do you want to create costing sheet for this, and can you
+confirm the task"): the quote goes with that question (``ask_task``,
+``need_task``). A "yes" takes the task suggested; a tender or PR number names
+another. The quote is then matched to it ("confirmed"), its files are read,
+and the usual costing question follows (``follow_up``, ``reading``).
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from typing import TYPE_CHECKING, Any, Final
 from sqlalchemy import select, update
 
 from app.models.quotewatch import QuoteAsk, QuoteMail
+from app.models.user import User
 from app.quotewatch import offers
 from app.quotewatch.classify import QUOTE
 
@@ -50,8 +58,14 @@ FAILED: Final = "failed"
 DECLINED: Final = "declined"
 WAITING: Final = "waiting"
 REPLACED: Final = "replaced"
+#: Asked which task a quote is for (it wasn't certain), and the costing.
+NEED_TASK: Final = "need_task"
+#: The task confirmed; the quote's files being read before the costing question.
+READING: Final = "reading"
 #: States still waiting on an answer.
-OPEN: Final = (ASKED, NEED_MARGIN)
+OPEN: Final = (ASKED, NEED_MARGIN, NEED_TASK)
+#: Set on a quote whose task somebody confirmed in Teams.
+CONFIRMED: Final = "confirmed"
 #: An ask is answered within this; after it, "yes" means something else.
 ANSWER_WITHIN: Final = timedelta(days=3)
 #: Above this the margin is taken for a typo and asked again.
@@ -266,9 +280,11 @@ async def ask(
     waiting: int = 0,
     owner_told: bool = False,
     owner_left_out: bool = False,
+    again: bool = False,
 ) -> bool:
     """Send the quote's message with the costing question, and keep the ask.
-    False when there is nothing to offer (the caller sends the plain notice)."""
+    False when there is nothing to offer (the caller sends the plain notice).
+    ``again``: they were sent this quote already (its task just confirmed)."""
     from app.quotewatch import teams
 
     assert w._factory is not None
@@ -292,6 +308,7 @@ async def ask(
         asking=True,
         owner_told=owner_told,
         owner_left_out=owner_left_out,
+        again=again,
     )
     email, _ = teams.recipient(row, names=names)
     chat_id = await teams._chat_id(w, target)
@@ -334,6 +351,86 @@ async def ask(
         row.matched_item_id,
         count,
     )
+    return True
+
+
+# ── the task not certain: ask it with the costing ──────────────────
+
+
+def suggested(row: QuoteMail) -> dict[str, Any] | None:
+    """The task the quote is most like, when there is one to name."""
+    return next(iter(row.candidates or []), None) or None
+
+
+def task_question(suggestion: dict[str, Any] | None) -> str:
+    """The question sent with a quote whose task is not certain."""
+    if suggestion:
+        return (
+            "➜ Do you want a costing sheet from this quote? Confirm its task first: reply "
+            "<b>yes</b> if it is that one, or send the task's tender or PR number. Or <b>no</b>."
+        )
+    return (
+        "➜ Do you want a costing sheet from this quote? Tell me its task: send the task's "
+        "tender or PR number. Or <b>no</b>."
+    )
+
+
+async def ask_task(
+    w: ITSupportWorker,
+    row: QuoteMail,
+    *,
+    target: str,
+    names: dict[str, str],
+    waiting: int = 0,
+    owner_told: bool = False,
+    owner_left_out: bool = False,
+) -> bool:
+    """Send a quote whose task is not certain, asking for the task and
+    whether to make the costing; keep the ask (``need_task``)."""
+    from app.quotewatch import teams
+
+    assert w._factory is not None
+    suggestion = suggested(row)
+    body = teams.message(
+        row,
+        names=names,
+        to=target,
+        waiting=waiting,
+        asking=True,
+        owner_told=owner_told,
+        owner_left_out=owner_left_out,
+        task_question=task_question(suggestion),
+    )
+    email, _ = teams.recipient(row, names=names)
+    chat_id = await teams._chat_id(w, target)
+    sent = await w._graph.send(chat_id, body)
+    async with w._factory() as session:
+        # As ask(): an older question they left waits; a "yes" now is this one's.
+        await session.execute(
+            update(QuoteAsk)
+            .where(QuoteAsk.asked_to == target.lower(), QuoteAsk.state.in_(OPEN))
+            .values(state=WAITING)
+        )
+        session.add(
+            QuoteAsk(
+                item_id="",
+                task=None,
+                asked_to=target.lower(),
+                owner_email=email or None,
+                chat_id=chat_id,
+                teams_message_id=str(sent.get("id") or "") or None,
+                options=[],
+                state=NEED_TASK,
+                # The quote it is about, and the task a plain "yes" takes.
+                result={
+                    "mail": str(row.id),
+                    "suggested": (suggestion or {}).get("item_id"),
+                    "suggested_title": (suggestion or {}).get("title"),
+                },
+            )
+        )
+        await session.commit()
+    logger.info("quote watch: asked %s which task the quote %s is for", target, row.id)
     return True
 
 
@@ -518,6 +615,8 @@ async def answer(
     # to this question in Teams.
     if chat_busy_with_plan and row.teams_message_id not in referenced(batch):
         return False
+    if row.state == NEED_TASK:
+        return await _answer_task(w, chat, row, words)
     reply = read_reply(words, options=row.options or [], state=row.state)
     if reply.kind == "unclear":
         return False
@@ -584,3 +683,210 @@ async def answer(
     )
     w._spawn(costing.build(w, row.id, chat, user_id), "quote-watch-costing")
     return True
+
+
+# ── the task confirmed in Teams ─────────────────────────────────────
+
+#: "yes" to the task suggested. Not "ok" or "sure": a nod to a weak guess
+#: must not file a costing under the wrong task.
+_TASK_YES: Final = re.compile(
+    r"\b(yes|yeah|yep|yup|correct|confirm(ed)?|right|that(\s+one|'?s\s+it)|same(\s+one)?)\b", re.I
+)
+#: A task's tender number ends this way in the team's RFQ subjects ("/ 9161").
+_SHORT: Final = re.compile(r"(?<!\d)(\d{4,5})(?!\d)")
+
+
+async def task_named(
+    session: Any, words: str, *, email: str, suggestion: str | None, matched: str | None
+) -> tuple[str | None, list[str]]:
+    """The task their answer names, and the numbers they gave. A number wins;
+    else "yes" takes the quote's task (somebody confirmed it meanwhile) or the
+    one suggested."""
+    from app.quotewatch import matching
+
+    numbers = matching.whole_numbers(words)
+    shorts = [n for n in _SHORT.findall(words) if not any(x.endswith(n) for x in numbers)]
+    rows = await matching.by_number(session, numbers) if numbers else []
+    if not rows and shorts:
+        rows = await matching.by_short_ref(session, shorts)
+    if rows:
+        mine = [r for r in rows if (r.assigned_email or "").lower() == email.lower()]
+        return (mine or rows)[0].item_id, numbers + shorts
+    if numbers or shorts:
+        return None, numbers + shorts
+    if _TASK_YES.search(words):
+        return matched or suggestion, []
+    return None, []
+
+
+async def _answer_task(w: ITSupportWorker, chat: Chat, row: QuoteAsk, words: str) -> bool:
+    """Their answer to "which task, and a costing?"."""
+    from app.quotewatch import teams
+
+    assert w._factory is not None
+    text = words.strip()
+    if _QUESTION.search(text) or (text.endswith("?") and not _TASK_YES.search(text)):
+        return False
+    result = dict(row.result or {})
+    # "no, it's 6000150700": not the one suggested, this one.
+    if _NO.search(text) and not re.search(r"\d{4,}", text):
+        await _close(w, row.id, DECLINED, words)
+        await w._say(chat, "OK, no costing sheet from this quote.")
+        await _then_next(w, chat)
+        return True
+    if (_WAIT.search(text) or teams.NEXT.match(text)) and not _TASK_YES.search(text):
+        if teams.NEXT.match(text) and not _WAIT.search(text) and result.get("suggested"):
+            # "ok" to a guess: not a yes to it.
+            title = _e(result.get("suggested_title") or "that task")
+            await w._say(
+                chat,
+                f"Is it <b>{title}</b>? Reply <b>yes</b>, or send the task's tender or PR "
+                "number. Or <b>next</b> to leave this quote.",
+            )
+            return True
+        await _close(w, row.id, WAITING, words)
+        await w._say(chat, "OK, I'll leave this quote.")
+        await _then_next(w, chat)
+        return True
+    mail_id = _uuid(result.get("mail"))
+    sharepoint = getattr(getattr(w._app, "state", None), "sharepoint", None)
+    async with w._factory() as session:
+        mail = await session.get(QuoteMail, mail_id) if mail_id else None
+        if mail is None:
+            return False
+        item_id, numbers = await task_named(
+            session, text, email=chat.email,
+            suggestion=result.get("suggested"), matched=mail.matched_item_id,
+        )
+        if item_id is None:
+            if numbers:
+                await w._say(
+                    chat,
+                    f"I couldn't find a task with {_e(', '.join(numbers))}. Send the tender or "
+                    "PR number as it is in the task's title.",
+                )
+                return True
+            return False
+        from app.quotewatch import matching
+
+        task = await matching.read_task(session, sharepoint, item_id)
+        if task is None:
+            await w._say(chat, "That task isn't on the list any more. Send another task's number.")
+            return True
+        mail.matched_item_id = item_id
+        mail.task = task
+        mail.match_method = CONFIRMED
+        mail.match_score = 1.0
+        mail.match_reason = f"confirmed in Teams by {chat.email.lower()}"[:1000]
+        mail.owner_email = (task.get("assignee_email") or "").lower() or mail.owner_email
+        read_already = mail.offer_state == offers.READ
+        if not read_already:
+            mail.offer_state, mail.offer_error = offers.PENDING, None
+        stored = await session.get(QuoteAsk, row.id)
+        if stored is None or stored.state != NEED_TASK:
+            return False
+        stored.item_id, stored.task, stored.state = item_id, task, READING
+        stored.answer = words[:300]
+        stored.answered_at = datetime.now(UTC)
+        await session.commit()
+    title = _e((task.get("title") or item_id)[:120])
+    if read_already:
+        await w._say(chat, f"Got it: <b>{title}</b>.")
+    else:
+        await w._say(
+            chat,
+            f"Got it: <b>{title}</b>. I'm reading the prices in the quote now; then I'll ask "
+            "you about the costing sheet.",
+        )
+    w._spawn(_read_then_ask(w), "quote-watch-confirmed")
+    return True
+
+
+async def _read_then_ask(w: ITSupportWorker) -> None:
+    """Read the confirmed quote now (the watch's reader), then ask."""
+    from app.quotewatch import teams
+
+    reader = getattr(getattr(w._app, "state", None), "quotewatch_worker", None)
+    try:
+        if reader is not None:
+            await reader.read_prices()
+        await teams.send_pending(w)
+    except Exception:  # noqa: BLE001 - the next round asks instead
+        logger.warning("quote watch: a confirmed quote could not be read now", exc_info=True)
+
+
+async def follow_up(w: ITSupportWorker) -> None:
+    """Quotes whose task was confirmed: once their prices are read, the
+    costing question; when they can't be, why. Run before each send round."""
+    from app.quotewatch import teams
+
+    assert w._factory is not None
+    since = datetime.now(UTC) - ANSWER_WITHIN
+    async with w._factory() as session:
+        rows = list((await session.scalars(
+            select(QuoteAsk).where(QuoteAsk.state == READING, QuoteAsk.created_at >= since)
+        )).all())
+        if not rows:
+            return
+        mails: dict[Any, QuoteMail | None] = {}
+        for a in rows:
+            mail_id = _uuid((a.result or {}).get("mail"))
+            mails[a.id] = await session.get(QuoteMail, mail_id) if mail_id else None
+        people = (await session.scalars(select(User).where(User.email.is_not(None)))).all()
+        names = {u.email.lower(): (u.display_name or u.email) for u in people}
+    for a in rows:
+        mail = mails.get(a.id)
+        too_old = mail is not None and mail.created_at < datetime.now(UTC) - offers.GIVE_UP_AFTER
+        if mail is not None and mail.offer_state == offers.PENDING and not too_old:
+            continue
+        asked = False
+        why = ""
+        if mail is None:
+            why = "the quote is no longer kept"
+        elif mail.offer_state == offers.READ:
+            try:
+                asked = await ask(w, mail, target=a.asked_to, names=names, again=True)
+            except Exception as exc:  # noqa: BLE001 - told, and the ask closed
+                logger.warning("quote watch: costing question for %s failed: %s", mail.id, exc)
+                continue
+            why = "" if asked else "no prices were found in it"
+        elif mail.offer_state == offers.PENDING:
+            why = "it came too long ago to be read now"
+        else:
+            why = mail.offer_error or "no prices could be read from it"
+        await _close(w, a.id, REPLACED if asked else FAILED, None, error=why or None)
+        if not asked:
+            try:
+                await w._graph.send(
+                    await teams._chat_id(w, a.asked_to),
+                    f"I couldn't read the prices in that quote ({_e(why[:200])}), so there's no "
+                    "costing to offer. You can make it from the task as usual.",
+                )
+            finally:
+                await teams.settle(w, a.asked_to)
+
+
+async def _close(
+    w: ITSupportWorker, ask_id: Any, state: str, words: str | None, *, error: str | None = None
+) -> None:
+    assert w._factory is not None
+    async with w._factory() as session:
+        stored = await session.get(QuoteAsk, ask_id)
+        if stored is None:
+            return
+        stored.state = state
+        if words:
+            stored.answer = words[:300]
+            stored.answered_at = datetime.now(UTC)
+        if error:
+            stored.error = error[:1000]
+        await session.commit()
+
+
+def _uuid(value: Any) -> Any:
+    import uuid
+
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError):
+        return None
