@@ -98,6 +98,7 @@ from app.reports.mailer import ReportMailer
 from app.reports.router import admin_router as reports_admin_router
 from app.reports.router import router as reports_router
 from app.roles.router import router as roles_router
+from app.suppliers.router import router as suppliers_router
 from app.taskcalendar.graph import TaskCalendar
 from app.taskcalendar.router import router as task_calendar_router
 from app.taskcalendar.worker import TaskCalendarWorker
@@ -431,6 +432,7 @@ def create_app() -> FastAPI:
     app.include_router(mailwatch_webhook_router, prefix=settings.api_prefix)
     app.include_router(mailwatch_router, prefix=settings.api_prefix)
     app.include_router(quotewatch_router, prefix=settings.api_prefix)
+    app.include_router(suppliers_router, prefix=settings.api_prefix)
     # Teams posts to it with the bot service's signature, not a session.
     app.include_router(nova_router, prefix=settings.api_prefix)
     app.include_router(payroll_router, prefix=settings.api_prefix)
