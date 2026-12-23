@@ -85,7 +85,8 @@ CATALOGUE: Final[tuple[Feature, ...]] = (
     Feature("past_bids", "Past bids and who knows this",
             "Searches past tasks, and says who has bid on similar ones.", "Answers", True),
     Feature("price_memory", "Price memory",
-            "What we were quoted before for an item, by whom and when.", "Answers", True),
+            "What we were quoted before for an item, by whom and when, and a supplier's "
+            "contacts, from the supplier library.", "Answers", True),
     Feature("quote_checks", "Quote checks",
             "A supplier quote read in chat is checked: validity against the BCD, currency, "
             "charges left out.", "Answers", True),

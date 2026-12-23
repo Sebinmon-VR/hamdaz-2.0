@@ -7,11 +7,15 @@ Two kinds of ask, answered the same way:
   the following" then numbered lines, each with its description, quantity,
   brand or reference, part number, and the buyer's own material number.
 
-**Our own quotes first, no model.** Suppliers who have quoted us that brand
-or item before, from the supplier quotes' lines, with the contacts their
-quotes gave.
+**The supplier library first, no model** (``library``, 2026-12-23). Suppliers
+who have quoted us that brand or item before, from the costings and the
+presales inboxes: what they quoted, their contacts and who we got it from,
+for whoever can open Quote requests.
 
-**Then the web, with Claude's web search** (the agents' model, Haiku): the
+**Then the web, only for what the library does not cover**: an item that
+fewer than ``ENOUGH`` of our suppliers have quoted, a place outside the UAE,
+or when they ask for it ("search the web", "new suppliers"). With Claude's
+web search (the agents' model, Haiku): the
 brand's own partner locator or where-to-buy page first, then business
 directories (Yellow Pages UAE, Connect.ae, the chambers, Kompass), then the
 companies' own sites and the stores that stock the item, online ones
@@ -27,8 +31,8 @@ are items; labels on them ("Brand/Reference:", "Part No:", "Material No.:",
 "Qty:") are read for what they say. The buyer's material number is theirs, not
 the maker's, so it is never searched for.
 
-Not in this step: keeping the list anywhere (the supplier library), and
-mailing the distributors. The list lives in the chat.
+Not in this step: adding what the web finds to the library (it holds only
+suppliers who quoted us), and mailing the distributors.
 """
 
 from __future__ import annotations
@@ -36,15 +40,15 @@ from __future__ import annotations
 import html
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 from urllib.parse import urlparse
 
-from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.model import AgentModel, Spent
-from app.models.comparison import SupplierQuote, SupplierQuoteItem
+from app.itsupport import library
+from app.suppliers.library import name_key, part_key
 
 logger = logging.getLogger("hamdaz.itsupport")
 
@@ -52,6 +56,10 @@ logger = logging.getLogger("hamdaz.itsupport")
 WEB_COUNT: Final = 8
 #: Suppliers from our own quotes shown, most lines first.
 OURS_COUNT: Final = 6
+#: This many of our suppliers for an item, and the web is not searched for it.
+ENOUGH: Final = 3
+#: Their quoted items shown under each.
+PRICES_SHOWN: Final = 3
 #: Items read from one message.
 MAX_ITEMS: Final = 15
 
@@ -84,6 +92,18 @@ _FILLER = re.compile(
     r"these|this|items?|list)\b",
     re.IGNORECASE,
 )
+#: The web asked for by name; "online UPS" and "web camera" are products.
+_WEB = re.compile(
+    r"\b(?:(?:on|from|over|in|search(?:ing)?|check|try)\s+(?:the\s+)?(?:web|internet|net|google)\b"
+    r"(?!\s*-?\s*(?:cam|filter|app|server|host|workspace|pixel|cloud))"
+    r"|online(?=\s*(?:too|also|as\s+well|please|pls)?\s*[?.!]*\s*$))"
+    r"(?:\s+(?:too|also|as\s+well))?",
+    re.IGNORECASE,
+)
+#: "new suppliers", "any other distributors": beyond the ones we know.
+_NEW = re.compile(
+    rf"\b(?:new|more|other|another|additional)\s+(?=(?:[\w&+.-]+\s+){{0,3}}{_KIND}\b)",
+    re.IGNORECASE)
 _NUMBERED = re.compile(r"^\s*(?:\d{1,3}|[a-z])\s*[.)]\s+(.*)$", re.IGNORECASE)
 #: A label on an item line, and the field it fills.
 _LABEL = re.compile(
@@ -144,6 +164,9 @@ class Item:
 class Ask:
     items: tuple[Item, ...]
     place: str
+    #: "" searches the web for what the library lacks; "too" searches it for
+    #: everything; "only" lists just the web's (ours were listed already).
+    web: str = ""
 
     @property
     def label(self) -> str:
@@ -205,9 +228,11 @@ def read_ask(message: str) -> Ask | None:
     an ask with no items when it does but names nothing to look for."""
     if not _IS_FIND.search(message):
         return None
+    web = "too" if _WEB.search(message) or _NEW.search(message) else ""
+    message = _NEW.sub("", _WEB.sub(" ", message))
     place_match = _PLACE.search(message)
     place = PLACES[place_match.group(1).lower()] if place_match else "the UAE"
-    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    lines = [line.strip() for line in message.splitlines() if line.strip()] or [""]
     items = _items(lines[1:]) if len(lines) > 1 else []
     if not items:
         head = _tidy(_FILLER.sub(" ", _PLACE.sub(" ", lines[0])).replace("?", " "))
@@ -215,7 +240,18 @@ def read_ask(message: str) -> Ask | None:
             items = _items([head])
         elif head:
             items = [Item(brand=head[:80])]
-    return Ask(tuple(items), place)
+    return Ask(tuple(items), place, web)
+
+
+def more_web(message: str) -> bool:
+    """"search the web too": the last list again, from the web. A few words
+    that name nothing else."""
+    if len(message) > 60 or not _WEB.search(message):
+        return False
+    rest = _FILLER.sub(" ", _WEB.sub(" ", message))
+    rest = re.sub(r"\b(?:yes|yeah|ok|okay|sure|now|then|also|too|and|do|go|ahead|search|check|"
+                  r"look|new|more|other|ones|them|that|well|as|thanks)\b", " ", rest, flags=re.I)
+    return not re.search(r"\w", rest)
 
 
 # ── our own supplier quotes ───────────────────────────────────────────
@@ -251,17 +287,23 @@ class Terms:
 
 def _terms(item: Item) -> Terms:
     part = item.part if len(item.part) >= 3 else ""
-    brand_words = re.findall(r"[A-Za-z][\w&+-]{2,}", item.brand)
+    # Two letters are enough of a brand ("HP", "3M"); they count as a whole word.
+    brand_words = re.findall(r"[A-Za-z0-9][\w&+-]+", item.brand)
     brand = brand_words[0] if brand_words and brand_words[0].lower() not in _COMMON else ""
     # A brand/model like "Neewer Basics X12B" carries the model too.
     if not part:
         part = next((w for w in brand_words[1:] if re.search(r"\d", w) and len(w) >= 3), "")
-    text = f"{item.description} {item.details}" if item.brand else item.description
+    if item.description:
+        text = f"{item.description} {item.details}" if item.brand else item.description
+    else:  # "network switches" with no label on it: every word tells
+        text = " ".join(w for w in brand_words[1:] if w != part)
     words = [
         w for w in re.findall(r"[A-Za-z][A-Za-z-]{3,}", text)
         if w.lower() not in _COMMON and w.lower() != brand.lower()
     ]
-    longest = sorted(dict.fromkeys(w.lower() for w in words), key=len, reverse=True)[:5]
+    # A plural is its singular: "switches" is on a quote as "switch".
+    single = [re.sub(r"(?<=(?:ch|sh|ss))es$|(?<=[^s])s$", "", w.lower()) for w in words]
+    longest = sorted(dict.fromkeys(single), key=len, reverse=True)[:5]
     return Terms(part, brand, tuple(longest))
 
 
@@ -270,67 +312,99 @@ def score(terms: Terms, line_brand: str | None, line_text: str) -> int:
     telling word 1. Two or more counts — the brand alone, or two words."""
     seen = f"{line_brand or ''} {line_text}".lower()
     points = 0
-    if terms.part and terms.part.lower() in seen:
+    if terms.part and (library.says(terms.part.lower(), seen) or (
+            len(bare := part_key(terms.part) or "") > library.SHORT
+            and bare in (part_key(line_text) or ""))):
         points += 4
-    if terms.brand and terms.brand.lower() in seen:
+    if terms.brand and library.says(terms.brand.lower(), seen):
         points += 2
     points += sum(1 for w in terms.words if w in seen)
     return points
 
 
-async def from_our_quotes(session: AsyncSession, ask: Ask) -> list[dict[str, Any]]:
-    """Suppliers who quoted us these brands or items: best matched and most
-    lines first, then the newest."""
+def sure(terms: Terms) -> int:
+    """The score from which a line is the item itself, not one like it."""
+    if terms.part:
+        return 4
+    if terms.brand:
+        return 2 + min(1, len(terms.words))
+    return max(2, min(3, len(terms.words)))
+
+
+def enough(item: Item, terms: Terms) -> int:
+    """The score a line needs to be shown at all: two, or three for a phrase
+    with no label on it, whose first word may be no brand ("network
+    switches" is not everything with "network" in it)."""
+    return 3 if terms.words and not item.description else 2
+
+
+async def from_our_quotes(
+    session: AsyncSession, ask: Ask, *, library_too: bool,
+) -> list[dict[str, Any]]:
+    """Suppliers who quoted us these brands or items: the most items and the
+    surest first, then the newest. ``library_too``: whether the asker may see
+    the supplier library; without, only names from the costings, no prices."""
+    wanted = {n: t for n, i in enumerate(ask.items, start=1) if (t := _terms(i)).any}
+    words = list(dict.fromkeys(w.lower() for t in wanted.values() for w in t.any))
     by_name: dict[str, dict[str, Any]] = {}
-    for number, item in enumerate(ask.items, start=1):
-        terms = _terms(item)
-        if not terms.any:
-            continue
-        maybe = or_(*[
-            or_(SupplierQuoteItem.brand.ilike(f"%{t}%"),
-                SupplierQuoteItem.description.ilike(f"%{t}%"),
-                SupplierQuoteItem.part_number.ilike(f"%{t}%"))
-            for t in terms.any
-        ])
-        candidates = (await session.execute(
-            select(
-                SupplierQuote.supplier_name, SupplierQuote.created_at, SupplierQuote.details,
-                SupplierQuote.contact, SupplierQuoteItem.brand, SupplierQuoteItem.description,
-                SupplierQuoteItem.part_number,
-            )
-            .join(SupplierQuoteItem, SupplierQuoteItem.quote_id == SupplierQuote.id)
-            .where(maybe)
-        )).all()
-        rows = []
-        for name, created, details, contact, line_brand, text, part in candidates:
-            points = score(terms, line_brand, f"{text} {part or ''}")
-            if points >= 2:
-                rows.append((name, created, details, contact, points))
-        for name, created, details, contact, points in rows:
-            key = (name or "").strip().lower()
-            if not key:
+    for line in await library.lines(session, words, every=False, library=library_too):
+        for number, terms in wanted.items():
+            points = score(terms, line.brand, f"{line.text} {line.part or ''}")
+            if points < enough(ask.items[number - 1], terms):
                 continue
-            found = by_name.setdefault(
-                key, {"name": name.strip(), "lines": 0, "best": 0, "last": None,
-                      "items": set()}
-            )
+            key = name_key(line.supplier) or line.supplier.lower()
+            found = by_name.setdefault(key, {
+                "name": line.supplier, "lines": 0, "best": 0, "last": line.at, "items": set(),
+                "sure": set(), "of": {}, "newest": line})
             found["lines"] += 1
             found["best"] = max(found["best"], points)
             found["items"].add(number)
-            if found["last"] is None or created > found["last"]:
-                d = details or {}
-                found.update(
-                    last=created,
-                    email=_first(d.get("emails")),
-                    phone=_first(d.get("phone") or d.get("mobile")),
-                    person=_first(d.get("contact_person") or contact),
-                    city=_first(d.get("city")), website=_first(d.get("website")),
-                )
-    ranked = sorted(
-        by_name.values(), key=lambda s: (len(s["items"]), s["best"], s["lines"], s["last"]),
-        reverse=True,
-    )
-    return ranked[:OURS_COUNT]
+            if points >= sure(terms):
+                found["sure"].add(number)
+            # Lines come newest first: the first of the surest is the latest price.
+            if number not in found["of"] or points > found["of"][number][0]:
+                found["of"][number] = (points, line)
+    ranked = sorted(by_name.values(), key=lambda s: (
+        len(s["sure"]), len(s["items"]), s["best"],
+        s["last"].timestamp() if s["last"] else 0, s["lines"]), reverse=True)
+    # Every item gets its best three first, so one busy item doesn't hide another's.
+    first = [s for n in wanted for s in [s for s in ranked if n in s["sure"]][:ENOUGH]]
+    shown = list({id(s): s for s in [*first, *ranked]}.values())[:max(OURS_COUNT, len(
+        {id(s) for s in first}))]
+    shown.sort(key=ranked.index)
+    await library.fill_in(session, {
+        id(n): n for s in shown for n in [s["newest"], *(line for _, line in s["of"].values())]
+    }.values())
+    for s in shown:
+        d = s["newest"].details
+        s.update(email=_first(d.get("emails")), phone=_first(d.get("phone") or d.get("mobile")),
+                 person=_first(d.get("contact_person")), city=_first(d.get("city")),
+                 website=_first(d.get("website")))
+        if library_too:
+            s["prices"] = [(n, line, n in s["sure"]) for n, (_, line) in sorted(s["of"].items())]
+            s["got_from"] = list(dict.fromkeys(
+                p for _, line in s["of"].values() for p in line.got_from))
+    return shown
+
+
+def for_the_web(ask: Ask, ours: list[dict[str, Any]]) -> tuple[Ask, list[int]] | None:
+    """What still needs the web, and those items' numbers in ``ask``; None
+    when enough of our own suppliers have quoted every item."""
+    everything = list(range(1, len(ask.items) + 1))
+    if ask.web or ask.place not in _UAE:
+        return ask, everything
+    lacking = [n for n in everything if sum(n in s.get("sure", ()) for s in ours) < ENOUGH]
+    if not lacking:
+        return None
+    return replace(ask, items=tuple(ask.items[n - 1] for n in lacking)), lacking
+
+
+def renumbered(companies: list[dict[str, Any]], numbers: list[int]) -> list[dict[str, Any]]:
+    """The web's item numbers, as the whole request numbers them."""
+    for c in companies:
+        c["items_covered"] = [numbers[n - 1] for n in c.get("items_covered") or []
+                              if isinstance(n, int) and 1 <= n <= len(numbers)]
+    return companies
 
 
 # ── the web ───────────────────────────────────────────────────────────
@@ -574,15 +648,34 @@ def _company_rows(companies: list[dict[str, Any]], ask: Ask) -> str:
     return f"<ul>{''.join(rows)}</ul>"
 
 
+def _quoted(s: dict[str, Any], ask: Ask) -> str:
+    """What they quoted for it: the item as they wrote it, its price and date."""
+    out = []
+    for number, line, same in (s.get("prices") or [])[:PRICES_SHOWN]:
+        text = " ".join(line.text.split())
+        said = _e(text if len(text) <= 70 else text[:68].rstrip() + "…")
+        price = library.money(line.price, line.currency)
+        bits = [said if same else f"similar: {said}"]
+        if price:
+            unit = f" / {_e(line.unit)}" if line.unit else ""
+            bits.append(f"<b>{_e(price)}</b>{unit}" + (" (to check)" if line.unchecked else ""))
+        if line.at:
+            bits.append(f"{line.at:%d %b %Y}")
+        out.append((f"item {number}: " if len(ask.items) > 1 else "") + " · ".join(bits))
+    return "".join(f"<br>{x}" for x in out)
+
+
 def reply_html(
     ask: Ask, ours: list[dict[str, Any]], web: list[dict[str, Any]], web_note: str | None,
-    listed: list[dict[str, Any]] | None = None,
+    listed: list[dict[str, Any]] | None = None, *, searched: list[int] | None = None,
 ) -> str:
+    """``searched``: the items the web was searched for ([] when none was;
+    None when not said)."""
     listed = listed or []
     parts = [f"Here's what I found for <b>{_e(ask.label)}</b> in {_e(ask.place)}:"]
     if len(ask.items) > 1:
-        listed = "".join(f"<li>{_e(i.label)}</li>" for i in ask.items)
-        parts.append(f"<ol>{listed}</ol>")
+        numbered = "".join(f"<li>{_e(i.label)}</li>" for i in ask.items)
+        parts.append(f"<ol>{numbered}</ol>")
     if ours:
         rows = []
         for s in ours:
@@ -592,7 +685,9 @@ def reply_html(
             if s.get("last"):
                 bits.append(f"last quoted us {s['last']:%d %b %Y}")
             bits += [_e(s.get(k)) for k in ("person", "phone", "email") if s.get(k)]
-            rows.append(f"<li>{' · '.join(bits)}</li>")
+            if s.get("got_from"):
+                bits.append(f"from {_e(', '.join(s['got_from']))}")
+            rows.append(f"<li>{' · '.join(bits)}{_quoted(s, ask)}</li>")
         parts.append(f"<b>Already quoted us</b><ul>{''.join(rows)}</ul>")
     if web:
         parts.append(f"<b>From the web</b>{_company_rows(web, ask)}")
@@ -609,4 +704,10 @@ def reply_html(
     elif web or listed:
         parts.append("<i>Contacts are as their pages show them; worth a quick check before you "
                      "call.</i>")
+    if searched == [] and ours:
+        parts.append("<i>These are from our supplier library, so I didn't search the web. Say "
+                     "\"search the web\" for new ones.</i>")
+    elif searched and len(searched) < len(ask.items):
+        parts.append(f"<i>I searched the web only for {_covers(searched, ask)}: our library has "
+                     "enough for the rest. Say \"search the web\" for all of them.</i>")
     return "<br>".join(parts)

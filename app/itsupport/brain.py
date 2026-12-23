@@ -183,7 +183,11 @@ Tasks, status and the team (use the tools you have; a tool that isn't there is s
   "Not needed" (an EOI, a regret): fine, nothing to file.
 - A tender by number or name ("tell me about 6000156411", "the ADNOC robots one"):
   find_tender. Past bids, "have we done this before", "who's bid on Fortinet": search_bids.
-  "What did we pay for X", "last price for Y": past_prices. Customer POs: customer_pos.
+  Our supplier library (everybody who has quoted us, from the costings and the presales
+  inboxes): "who sells X", "last price for Y", "what did we pay for X", "contact for NMK":
+  past_prices, with only the names in it. Answer with the supplier, price, date and who we
+  got it from (got_from), newest first; say when a price is still to be checked. The page is
+  [Suppliers]({app}/suppliers). Customer POs: customer_pos.
 - An amount in another currency: convert_currency (Zoho's rate). Never convert yourself.
 - "How do I … in the ERP": erp_guide, and give the page's link.
 - Leave: "who's off today/this week" from the team list in the context (it marks who's away)
@@ -503,9 +507,11 @@ _TOOLS: Final[list[dict[str, Any]]] = [
     },
     {
         "name": "find_suppliers",
-        "description": "Start the supplier and distributor search (our past quotes, the web, "
-                       "UAE directories). It posts its own progress and the list in the chat; "
-                       "just tell them it's running.",
+        "description": "Start the supplier and distributor search: our supplier library first, "
+                       "then the web and UAE directories for the items the library lacks. It "
+                       "posts its own progress and the list in the chat; just tell them it's "
+                       "running. For one question about who quoted us or at what price, use "
+                       "past_prices instead.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -520,8 +526,10 @@ _TOOLS: Final[list[dict[str, Any]]] = [
                     "additionalProperties": False,
                 }},
                 "place": {"type": "string", "description": "the UAE unless they said otherwise"},
+                "web_too": {"type": "boolean", "description": "true only when they want new "
+                            "suppliers or the web searched as well"},
             },
-            "required": ["items", "place"], "additionalProperties": False,
+            "required": ["items", "place", "web_too"], "additionalProperties": False,
         },
     },
 ]
@@ -1005,7 +1013,8 @@ class Brain:
             items = tuple(distributors.Item(description=i["description"][:200],
                                             brand=i["brand"][:80], part=i["part"][:80],
                                             qty=i["qty"][:20]) for i in args["items"][:10])
-            await turn.on_find(distributors.Ask(items, args["place"] or "the UAE"))
+            await turn.on_find(distributors.Ask(items, args["place"] or "the UAE",
+                                                "too" if args.get("web_too") else ""))
             return "Started. Its progress and the list post in the chat by themselves."
         return f"No tool called {name}."
 

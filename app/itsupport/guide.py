@@ -44,6 +44,12 @@ GUIDE: Final[tuple[Entry, ...]] = (
           "Start a comparison with two or more supplier quotes: it lines items up and shows "
           "the cheapest per line and overall. A costing sheet with several quotes compares "
           "them too."),
+    Entry(("supplier library", "suppliers", "vendor", "vendors", "past price", "who sells"),
+          "Find a supplier or a past price", "/suppliers",
+          "Every supplier who has quoted us, with their quotes, prices and contacts, and who "
+          "we got each from. Search a supplier, or an item on the Items tab; correct a "
+          "supplier's details on its own window. New quotes add themselves. Or ask me here: "
+          "\"who sells Moxa\", \"last price for SC0555\"."),
     Entry(("enquiry analysis", "analyse", "analyze", "rfq", "tender document", "requirements",
            "boq"),
           "Read a tender's requirements", "/enquiries",

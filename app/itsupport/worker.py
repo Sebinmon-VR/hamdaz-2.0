@@ -40,7 +40,7 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 from zoneinfo import ZoneInfo
@@ -74,6 +74,7 @@ from app.itsupport import (
 from app.itsupport import brief as brief_mod
 from app.itsupport import files as files_mod
 from app.itsupport import goal as goal_mod
+from app.itsupport import library as library_mod
 from app.itsupport import links as app_links
 from app.itsupport import lookups as lookups_mod
 from app.itsupport import sent as sent_mod
@@ -152,6 +153,9 @@ class Chat:
     waiting_files: tuple[list[files_mod.Opened], float] | None = None
     #: Suppliers offered to be found for the items just read, waiting on a yes.
     offer: tuple[distributors.Ask, float] | None = None
+    #: The suppliers last listed here and when (monotonic), so "search the web
+    #: too" knows for what.
+    listed: tuple[distributors.Ask, float] | None = None
     #: The brain's chat: messages not answered yet, when the first and the
     #: last of them came (monotonic), and whether a turn is running.
     pending: list[dict[str, Any]] = field(default_factory=list)
@@ -626,7 +630,8 @@ class ITSupportWorker:
         assert self.me_id is not None
         if self._documents_turn(chat, asked, newest_first):
             return True
-        ask = distributors.read_ask(talk.plain(asked[0]))
+        ask = self._again(chat, talk.plain(asked[0])) or distributors.read_ask(
+            talk.plain(asked[0]))
         if ask is not None and ask.items:
             what = ask.label.removeprefix("these ")
             if len(what) > 40:
@@ -961,7 +966,8 @@ class ITSupportWorker:
                     "I can't open files sent in chat yet, I'm still waiting on the permission "
                     "for that. Could you paste the text in for now?"))
                 return
-            ask = distributors.read_ask(words) if words and len(batch) == 1 else None
+            ask = (self._again(chat, words) or distributors.read_ask(words)
+                   ) if words and len(batch) == 1 else None
             if ask is not None and ask.items and chat.plan is None:
                 logger.info("it support: %s asked for %s distributors in %s (rules)",
                             chat.email, ask.label, ask.place)
@@ -1404,28 +1410,39 @@ class ITSupportWorker:
         return "\n\n".join(line for line in lines if line)
 
     async def _find(self, chat: Chat, ask: distributors.Ask, progress: Progress) -> None:
-        """Our quotes, then the web, shown step by step; the list posted into
-        the chat."""
+        """The supplier library, then the web for what it lacks, shown step by
+        step; the list posted into the chat."""
         started = time.monotonic()
         ours: list[dict] = []
         library = "nothing on record"
+        chat.listed = (ask, started)
         if self._factory is not None:
             try:
+                # What the Suppliers page would show them; never what suppliers
+                # charge us into a meeting's chat, where a customer may read it.
+                person = await self._person(chat)
+                sees = person is not None and library_mod.allowed(person[1]) and \
+                    not getattr(chat, "meeting", False)
                 async with self._factory() as session:
-                    ours = await distributors.from_our_quotes(session, ask)
+                    ours = await distributors.from_our_quotes(session, ask, library_too=sees)
                 if ours:
                     library = f"{len(ours)} supplier(s) quoted us before"
             except Exception:  # noqa: BLE001 - the web part can still answer
                 logger.exception("it support: reading our supplier quotes failed")
                 library = "couldn't be read just now"
         progress.done(library)
+        wanted = distributors.for_the_web(ask, ours)
         web: list[dict] = []
         listed: list[dict] = []
         note: str | None = None
         spent, spent_dirs = Spent(), Spent()
-        if not self._finder.configured:
+        searched: list[int] = []
+        if wanted is None:
+            pass  # enough of our own suppliers quoted every item
+        elif not self._finder.configured:
             note = "I can't search the web right now, so this is only from our own quotes."
         else:
+            lacking, searched = wanted
             known = [s["name"] for s in ours]
             sites = distributors.directories_for(ask.place)
             names = ", ".join(distributors.DIRECTORY_NAMES.get(d, d) for d in sites[:2])
@@ -1434,7 +1451,7 @@ class ITSupportWorker:
 
             async def step(search, index: int, spent_here: Spent) -> list[dict]:
                 try:
-                    found = await search(self._finder, ask, known, spent_here)
+                    found = await search(self._finder, lacking, known, spent_here)
                 except Exception as exc:  # noqa: BLE001 - the other step still answers
                     logger.warning("it support: a search failed: %s", exc)
                     progress.done("didn't come back", index)
@@ -1455,9 +1472,12 @@ class ITSupportWorker:
             spent.output_tokens += spent_dirs.output_tokens
             spent.searches += spent_dirs.searches
         await progress.finish()
-        listed = distributors.only_new(listed, web)
+        listed = distributors.renumbered(distributors.only_new(listed, web), searched)
+        web = distributors.renumbered(web, searched)
         took = time.monotonic() - started
-        body = distributors.reply_html(ask, ours, web, note, listed)
+        body = distributors.reply_html(
+            ask, [] if ask.web == "only" and (web or listed) else ours, web, note, listed,
+            searched=searched)
         if self._settings.it_support_show_timing:
             body += (
                 f"<br><br><i>({took:.0f}s · {spent.searches} web searches · about "
@@ -1470,7 +1490,7 @@ class ITSupportWorker:
             logger.warning("it support: the distributor list could not be sent: %s", exc)
             return
         logger.info(
-            "it support: %s distributors for %s: %d from our quotes, %d from the web, %d from "
+            "it support: %s distributors for %s: %d from the library, %d from the web, %d from "
             "directories in %.0fs (%d searches, about $%.3f)", ask.label, chat.email, len(ours),
             len(web), len(listed), took,
             spent.searches, spent.cost(self._finder.model),
@@ -1807,6 +1827,14 @@ class ITSupportWorker:
         sent = await self._graph.send(chat.chat_id, html_body)
         chat.seen.add(str(sent.get("id")))
         chat.active_at, chat.notes_behind = time.monotonic(), True
+
+    @staticmethod
+    def _again(chat: Chat, words: str) -> distributors.Ask | None:
+        """"Search the web too", soon after a list: the same items, the web's."""
+        if chat.listed is None or time.monotonic() - chat.listed[1] > WAITING_SECONDS \
+                or not distributors.more_web(words):
+            return None
+        return replace(chat.listed[0], web="only")
 
     async def _find_for(self, chat: Chat, ask: distributors.Ask) -> None:
         what = ask.label.removeprefix("these ")

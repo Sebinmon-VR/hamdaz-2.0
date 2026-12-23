@@ -9,7 +9,8 @@ offered to the model only while its feature is on (``features``):
 * ``find_tender`` (tender_lookup): one tender by number or words, with its
   folder and costing;
 * ``search_bids`` (past_bids): past tasks like this, and who bid on them;
-* ``past_prices`` (price_memory): what suppliers quoted us for an item;
+* ``past_prices`` (price_memory): what suppliers quoted us for an item, and a
+  supplier's contacts, from the supplier library (``library``);
 * ``convert_currency`` (currency): at Zoho Books' rate, worked out exactly;
 * ``erp_guide`` (howto): how to do something in the ERP, with the page;
 * ``connect_colleague`` (connect_people): for someone who oversees a team,
@@ -30,11 +31,11 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.itsupport import features, guide, status, when
+from app.itsupport import features, guide, library, status, when
 
 if TYPE_CHECKING:
     from app.itsupport.brain import Person, Turn
@@ -97,9 +98,11 @@ TOOLS: Final[list[tuple[str, dict[str, Any]]]] = [
                                                    "description": "\"\" for any"}})),
     ("price_memory", _tool(
         "past_prices",
-        "What suppliers quoted us before for an item (brand, model, part number or "
-        "description): supplier, unit price, currency, date, and the costing it was for.",
-        {"item": {"type": "string"}})),
+        "Our supplier library: who has quoted us an item and at what price (unit price, "
+        "date, the costing, who we got it from), and a supplier's contacts and brands.",
+        {"item": {"type": "string", "description": "Only the names: a brand, model, part "
+                  "number or product, and/or a supplier (\"Moxa\", \"SC0555\", \"NMK\", "
+                  "\"NMK QSC\"). Every word must match."}})),
     ("currency", _tool(
         "convert_currency",
         "Convert an amount at Zoho Books' rate (the rate costings use). Never convert "
@@ -143,6 +146,14 @@ def offered(settings: Settings, email: str = "") -> list[dict[str, Any]]:
     tester = (getattr(settings, "it_support_try_to", "") or "").strip().lower()
     return [tool for key, tool in TOOLS if features.on(settings, key)
             and not (key in TRYING and tester and email.strip().lower() != tester)]
+
+
+#: Quoted lines given for one price question; the rest are counted.
+MAX_PRICES: Final = 20
+
+
+def _plain(number: Decimal | None) -> str | None:
+    return f"{number.normalize():f}" if number is not None else None
 
 
 def link_base(settings: Settings) -> str:
@@ -463,48 +474,43 @@ class Lookups:
 
     # ── prices ──
 
-    async def _prices(self, person: Person, item: str) -> str:
-        allowed = person.access.is_admin or {"quotes", "quote_requests"} & person.access.modules
-        if not allowed:
+    async def _prices(self, person: Person, question: str) -> str:
+        """Who quoted us this and at what price, and the supplier they name:
+        from the supplier library, for whoever can open its page."""
+        sees = library.allowed(person.access)
+        if not sees and "quotes" not in person.access.modules:
             return "They don't have the quotes module, so past prices can't be shown."
-        from app.models.comparison import SupplierQuote, SupplierQuoteItem
-        from app.models.quoting import QuoteRequest
-
-        tokens = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-./]{1,}", item)
-                  if len(t) >= 3 and t.lower() not in _STOP][:4]
-        if not tokens:
-            return "Say the item: a brand, model, part number or a few words."
-        conditions = [or_(SupplierQuoteItem.description.ilike(f"%{t}%"),
-                          SupplierQuoteItem.brand.ilike(f"%{t}%"),
-                          SupplierQuoteItem.part_number.ilike(f"%{t}%")) for t in tokens]
+        words = library.words_of(question)
+        if not words:
+            return "Say the item or the supplier: a brand, model, part number or a name."
         assert self._factory is not None
         async with self._factory() as session:
-            rows = (await session.execute(
-                select(SupplierQuoteItem, SupplierQuote)
-                .join(SupplierQuote, SupplierQuoteItem.quote_id == SupplierQuote.id)
-                .where(*conditions)
-                .order_by(SupplierQuoteItem.created_at.desc()).limit(15))).all()
-            comparison_ids = {sq.comparison_id for _, sq in rows if sq.comparison_id}
-            costings = {q.comparison_id: q for q in (await session.scalars(
-                select(QuoteRequest).where(QuoteRequest.comparison_id.in_(comparison_ids))
-            )).all()} if comparison_ids else {}
-        if not rows:
-            return f"No supplier quote line mentions {item!r}."
+            named = await library.suppliers(session, words) if sees else []
+            found = await library.lines(session, words, every=True, library=sees)
+            shown = found[:MAX_PRICES]
+            await library.fill_in(session, shown)
+        if not named and not found:
+            return (f"Nobody in the supplier library has quoted {question!r}. Fewer or other "
+                    "words may find it; find_suppliers searches the web.")
         base = link_base(self._settings)
-        out = []
-        for line, sq in rows:
-            costing = costings.get(sq.comparison_id)
-            out.append({
-                "supplier": sq.supplier_name, "item": line.description,
-                "part": line.part_number, "brand": line.brand,
-                "qty": str(line.quantity) if line.quantity is not None else None,
-                "unit_price": str(line.unit_price) if line.unit_price is not None else None,
-                "currency": sq.currency, "quote_date": sq.quote_date,
-                "received": line.created_at.date().isoformat() if line.created_at else None,
-                "costing": f"{costing.reference} {base}/quote-requests/{costing.id}"
-                if costing else None,
-            })
-        return _json({"lines": out})
+        lines = [{k: v for k, v in {
+            "supplier": n.supplier, "item": " ".join(n.text.split())[:160], "part": n.part,
+            "brand": n.brand, "qty": _plain(n.quantity), "unit": n.unit,
+            "unit_price": library.money(n.price, n.currency),
+            "quoted": n.at.date().isoformat() if n.at else None, "delivery": n.delivery,
+            "chosen_on_costing": n.chosen or None, "to_check": n.unchecked or None,
+            "got_from": n.got_from or None,
+            "costing": f"{n.reference or ''} {base}/quote-requests/{n.quote_request_id}".strip()
+            if n.quote_request_id else None,
+        }.items() if v} for n in shown]
+        out: dict[str, Any] = {"suppliers": named, "lines": lines}
+        if len(found) > len(shown):
+            out["more"] = (f"{len(found) - len(shown)} older line(s) from "
+                           f"{len({n.supplier for n in found})} supplier(s) in all; add a word "
+                           "to narrow it.")
+        out["note"] = ("lines are newest first; to_check = the quote's sums weren't confirmed. "
+                       f"Page: {base}/suppliers")
+        return _json(out)
 
     # ── currency ──
 
