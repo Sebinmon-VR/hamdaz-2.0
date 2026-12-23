@@ -27,6 +27,7 @@ from app.intake.graph_mail import MailReader
 from app.proposals.sharepoint import SharePointProposals
 from app.quotewatch import offers, service
 from app.quotewatch.mailbox import ReadOnlyMailbox
+from app.suppliers import incoming
 
 logger = logging.getLogger("hamdaz.quotewatch.worker")
 
@@ -97,6 +98,18 @@ class QuoteWatchWorker:
         except Exception:  # noqa: BLE001 - a loop must not die
             logger.exception("quote watch pass failed")
         await self.read_prices()
+        await self.fill_library()
+
+    async def fill_library(self) -> None:
+        """Every quote found, into the supplier library (app/suppliers/incoming.py)."""
+        if self._settings is None:
+            return
+        try:
+            await incoming.file_new(
+                self._factory, box=self._box, model=self._text_model, settings=self._settings
+            )
+        except Exception:  # noqa: BLE001 - a loop must not die
+            logger.exception("supplier library: adding new quotes failed")
 
     async def read_prices(self) -> None:
         """The found quotes' prices, read and checked, outside the read's

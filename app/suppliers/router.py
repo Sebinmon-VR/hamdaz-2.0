@@ -137,6 +137,8 @@ class LibraryOut(BaseModel):
     offers: int
     items: int
     to_check: int
+    #: When a quote last came in: new ones are added as they arrive.
+    last_added: datetime | None = None
 
 
 class ChecksOut(BaseModel):
@@ -269,6 +271,7 @@ async def suppliers(session: Session) -> LibraryOut:
         suppliers=out, offers=sum(r.offers for r in out),
         items=sum(len(o.prices) for s in rows for o in s.offers),
         to_check=sum(r.to_check for r in out),
+        last_added=max((o.created_at for s in rows for o in s.offers), default=None),
     )
 
 

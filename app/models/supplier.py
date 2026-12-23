@@ -181,3 +181,21 @@ class SupplierPrice(Base, UUIDPrimaryKey, Timestamped):
     line_total: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
 
     offer: Mapped[SupplierOffer] = relationship(back_populates="prices")
+
+
+class SupplierMailRead(Base):
+    """What came of one quote mail the watch found, read for the library:
+    ``filed``, ``not_quote``, ``retry`` or ``gave_up``. Each is read once."""
+
+    __tablename__ = "supplier_mail_reads"
+
+    #: The quote watch's key: the mail's internet message id.
+    message_key: Mapped[str] = mapped_column(String(500), primary_key=True)
+    state: Mapped[str] = mapped_column(String(20), nullable=False)
+    tries: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0"))
+    error: Mapped[str | None] = mapped_column(Text)
+    cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(10, 6), nullable=False, default=Decimal(0), server_default=text("0"))
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_try_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

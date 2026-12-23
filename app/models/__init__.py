@@ -143,11 +143,12 @@ from app.models.templates import FieldType, FormTemplate, TemplateGrant, Templat
 from app.models.user import User
 from app.models.website import WebsiteEnquiry, WebsiteEnquirySettings, WebsiteEnquiryStatus
 from app.models.quotewatch import QuoteAsk, QuoteMail, QuoteWatchSettings
-from app.models.supplier import Supplier, SupplierOffer, SupplierPrice
+from app.models.supplier import Supplier, SupplierMailRead, SupplierOffer, SupplierPrice
 from app.models.zoho import ZohoToken
 
 __all__ = [
     "Supplier",
+    "SupplierMailRead",
     "SupplierOffer",
     "SupplierPrice",
     "WebsiteEnquiry",
