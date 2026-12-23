@@ -10,8 +10,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -37,6 +38,39 @@ router = APIRouter(
     dependencies=[Depends(module_guard("quote_requests", "Quote Requests"))],
 )
 Session = Annotated[AsyncSession, Depends(get_session)]
+
+@dataclass
+class Received:
+    """Only quotes received from ``since`` to ``until``, both days included
+    (UAE days). Neither given: every quote."""
+
+    since: datetime | None
+    until: datetime | None
+
+    @property
+    def has_none(self) -> bool:
+        return self.since is None and self.until is None
+
+    def has(self, o: SupplierOffer) -> bool:
+        if self.has_none:
+            return True
+        at = o.offered_at
+        return bool(at and (not self.since or at >= self.since)
+                    and (not self.until or at < self.until))
+
+    def of(self, s: Supplier) -> list[SupplierOffer]:
+        return [o for o in s.offers if self.has(o)]
+
+
+def _received(since: date | None = None, until: date | None = None) -> Received:
+    uae = ZoneInfo("Asia/Dubai")
+    return Received(
+        datetime.combine(since, time(), uae) if since else None,
+        datetime.combine(until + timedelta(days=1), time(), uae) if until else None,
+    )
+
+
+InDates = Annotated[Received, Depends(_received)]
 
 BANK = ("bank_name", "account_name", "account_number", "iban", "swift")
 
@@ -214,9 +248,9 @@ def _offer(o: SupplierOffer, name: str, people: People) -> OfferOut:
     )
 
 
-def _row(s: Supplier, people: People) -> SupplierRow:
+def _row(s: Supplier, people: People, offers: list[SupplierOffer]) -> SupplierRow:
     d, brands = s.details or {}, {}
-    for o in s.offers:
+    for o in offers:
         for p in o.prices:
             if p.brand:
                 brands.setdefault(p.brand.casefold(), p.brand)
@@ -224,11 +258,11 @@ def _row(s: Supplier, people: People) -> SupplierRow:
     return SupplierRow(
         id=s.id, name=s.name, country=d.get("country"), contact=d.get("contact_person"),
         email=(d.get("emails") or [sender])[0], phone=d.get("mobile") or d.get("phone"),
-        brands=list(brands.values())[:8], offers=len(s.offers),
-        chosen=sum(o.chosen for o in s.offers),
-        last_offer=max((o.offered_at for o in s.offers if o.offered_at), default=None),
-        to_check=len(s.flags or []) + sum(o.state == "check" for o in s.offers),
-        got_from=list(dict.fromkeys(n for o in s.offers for n in people.of(o))),
+        brands=list(brands.values())[:8], offers=len(offers),
+        chosen=sum(o.chosen for o in offers),
+        last_offer=max((o.offered_at for o in offers if o.offered_at), default=None),
+        to_check=len(s.flags or []) + sum(o.state == "check" for o in offers),
+        got_from=list(dict.fromkeys(n for o in offers for n in people.of(o))),
     )
 
 
@@ -258,7 +292,7 @@ async def _get(session: AsyncSession, supplier_id: uuid.UUID) -> Supplier:
 
 
 @router.get("", response_model=LibraryOut)
-async def suppliers(session: Session) -> LibraryOut:
+async def suppliers(session: Session, dates: InDates) -> LibraryOut:
     try:
         rows = (await session.scalars(
             select(Supplier).where(Supplier.is_supplier).order_by(func.lower(Supplier.name))
@@ -266,10 +300,12 @@ async def suppliers(session: Session) -> LibraryOut:
     except ProgrammingError:
         return LibraryOut(ready=False, suppliers=[], offers=0, items=0, to_check=0)
     people = await _people(session, (o for s in rows for o in s.offers))
-    out = [_row(s, people) for s in rows]
+    shown = [(s, dates.of(s)) for s in rows]
+    # A supplier with no quote in the dates is left out; with no dates, none is.
+    out = [_row(s, people, offers) for s, offers in shown if offers or dates.has_none]
     return LibraryOut(
         suppliers=out, offers=sum(r.offers for r in out),
-        items=sum(len(o.prices) for s in rows for o in s.offers),
+        items=sum(len(o.prices) for _, offers in shown for o in offers),
         to_check=sum(r.to_check for r in out),
         last_added=max((o.created_at for s in rows for o in s.offers), default=None),
     )
@@ -277,7 +313,7 @@ async def suppliers(session: Session) -> LibraryOut:
 
 @router.get("/items", response_model=list[ItemRow])
 async def items(
-    session: Session, q: Annotated[str, Query(max_length=200)] = "",
+    session: Session, dates: InDates, q: Annotated[str, Query(max_length=200)] = "",
     limit: Annotated[int, Query(ge=1, le=500)] = 300,
 ) -> list[ItemRow]:
     """Priced items, newest first: every word must be in the item, its brand,
@@ -290,6 +326,10 @@ async def items(
         .order_by(SupplierOffer.offered_at.desc().nulls_last(), SupplierPrice.position)
         .limit(limit)
     )
+    if dates.since:
+        query = query.where(SupplierOffer.offered_at >= dates.since)
+    if dates.until:
+        query = query.where(SupplierOffer.offered_at < dates.until)
     for word in q.split()[:8]:
         like = "%" + word.replace("\\", "").replace("%", r"\%").replace("_", r"\_") + "%"
         ways = [SupplierPrice.description.ilike(like), SupplierPrice.brand.ilike(like),
@@ -312,7 +352,7 @@ async def items(
 
 
 @router.get("/checks", response_model=ChecksOut)
-async def checks(session: Session, bank: SeesBank) -> ChecksOut:
+async def checks(session: Session, bank: SeesBank, dates: InDates) -> ChecksOut:
     rows = (await session.scalars(
         select(Supplier).where(Supplier.is_supplier).order_by(func.lower(Supplier.name))
     )).all()
@@ -321,8 +361,9 @@ async def checks(session: Session, bank: SeesBank) -> ChecksOut:
     }
     people = await _people(session, (o for s in rows for o in s.offers))
     return ChecksOut(
-        offers=[_offer(o, s.name, people) for s in rows for o in s.offers if o.state == "check"],
-        suppliers=[_row(s, people) for s in rows if said[str(s.id)]],
+        offers=[_offer(o, s.name, people) for s in rows for o in dates.of(s) if o.state == "check"],
+        suppliers=[_row(s, people, dates.of(s)) for s in rows
+                   if said[str(s.id)] and (dates.of(s) or dates.has_none)],
         flags={k: v for k, v in said.items() if v},
     )
 
