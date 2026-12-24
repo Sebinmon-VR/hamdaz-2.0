@@ -25,6 +25,7 @@ from app.core.config import Settings
 from app.core.mail import Attachment, GraphMailer, MailError
 from app.greetings import card
 from app.greetings.festive import UAE
+from app.greetings.team_card import TeamCardSender
 from app.models.itsupport import ITSupportActivity, ITSupportSent
 from app.models.role import Role, UserRole
 from app.models.team import Team, TeamMembership
@@ -32,6 +33,10 @@ from app.models.user import User
 from app.proposals.oversight import GLOBAL_OVERSIGHT, TEAM_OVERSIGHT
 
 logger = logging.getLogger("hamdaz.greetings")
+
+#: The cards by email are paused (24 December 2026): one card in Teams takes
+#: their place. True brings the page's mail part and the sending back.
+MAIL_ON: Final = False
 
 KIND: Final = "greeting"
 SCHEDULED: Final = "scheduled"
@@ -175,13 +180,15 @@ async def send_card(mailer: GraphMailer, settings: Settings, *, email: str, name
 
 
 class GreetingWorker:
-    """Sends a schedule's cards when their time comes. One server does it
-    (production), and the claims hold even if two ever tried."""
+    """Sends a schedule's cards when their time comes, the Teams one and (while
+    they are on) the mails. One server does it (production), and the claims
+    hold even if two ever tried."""
 
     def __init__(self, *, factory: async_sessionmaker[AsyncSession], mailer: GraphMailer,
-                 settings: Settings) -> None:
+                 settings: Settings, team_card: TeamCardSender | None = None) -> None:
         self._factory = factory
         self._mailer = mailer
+        self._team_card = team_card
         self._settings = settings
         self._task: asyncio.Task | None = None
 
@@ -206,6 +213,13 @@ class GreetingWorker:
             await asyncio.sleep(EVERY_SECONDS)
 
     async def run_once(self) -> None:
+        if self._team_card is not None:
+            try:
+                await self._team_card.run_once()
+            except Exception:  # noqa: BLE001 - the mails don't wait for it
+                logger.exception("team card pass failed")
+        if not MAIL_ON:
+            return
         async with self._factory() as session:
             due = [r.id for r in await _open(session)
                    if datetime.fromisoformat(r.detail["send_at"]) <= datetime.now(UTC)]

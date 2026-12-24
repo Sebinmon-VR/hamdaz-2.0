@@ -91,6 +91,7 @@ from app.proposals.router import router as proposals_router
 from app.proposals.sharepoint import SharePointProposals
 from app.greetings.router import router as greetings_router
 from app.greetings.service import GreetingWorker
+from app.greetings.team_card import TeamCardSender
 from app.quotewatch.router import router as quotewatch_router
 from app.quotewatch.worker import QuoteWatchWorker
 from app.quoting.mailer import QuoteMailer
@@ -301,10 +302,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     if settings.mailwatch_worker_on:
         app.state.quotewatch_worker.start()
-    # Greeting cards by email at a set time; one server sends them (production).
+    # The Christmas card, in Teams or by email, at a set time; one server
+    # sends it (production).
     app.state.greeting_mailer = GraphMailer(settings, http)
     app.state.greeting_worker = GreetingWorker(
         factory=get_session_factory(), mailer=app.state.greeting_mailer, settings=settings,
+        team_card=TeamCardSender(
+            factory=get_session_factory(), poster=app.state.teams_poster),
     )
     if settings.mailwatch_worker_on:
         app.state.greeting_worker.start()

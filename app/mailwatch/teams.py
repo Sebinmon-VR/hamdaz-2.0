@@ -706,6 +706,67 @@ class TeamsPoster:
         row.last_used_at = datetime.now(UTC)
         row.last_error = None
 
+    async def post_message(
+        self, row: MailWatchTeams, where: str, message: dict[str, Any]
+    ) -> str:
+        """Post a ready message to one place, wherever the cards go: ``where``
+        is "chats/{id}" or "teams/{id}/channels/{id}".
+        TeamsError only when nothing was posted; no answer, or a server error,
+        raises httpx.HTTPError, because the message may be there."""
+        if where.startswith("chats/") and not can_chat(row):
+            raise TeamsError("Posting to a chat needs the Teams account connected again.")
+        try:
+            token = await self._token(row)
+        except httpx.HTTPError as exc:
+            raise TeamsError("Microsoft didn't answer the Teams sign-in.") from exc
+        response = await self._http.post(
+            f"{GRAPH_BASE}/{where}/messages",
+            headers={"Authorization": f"Bearer {token}"}, json=message, timeout=60,
+        )
+        if response.status_code == 401:
+            self._cached = None
+        if response.status_code >= 500:
+            response.raise_for_status()
+        if response.status_code >= 400:
+            raise TeamsError(f"Teams refused the post ({response.status_code}): {response.text[:300]}")
+        row.last_used_at = datetime.now(UTC)
+        return str(response.json().get("id") or "")
+
+    async def chat_with(self, row: MailWatchTeams, person_id: str) -> str:
+        """The connected account's one-to-one chat with a person (their
+        directory id): Graph gives back the existing one."""
+        if not can_chat(row) or not row.account_id:
+            raise TeamsError("Posting to a chat needs the Teams account connected again.")
+        try:
+            response = await self._http.post(
+                f"{GRAPH_BASE}/chats",
+                headers={"Authorization": f"Bearer {await self._token(row)}"},
+                json={"chatType": "oneOnOne", "members": [{
+                    "@odata.type": "#microsoft.graph.aadUserConversationMember",
+                    "roles": ["owner"],
+                    "user@odata.bind": f"{GRAPH_BASE}/users('{who}')",
+                } for who in (row.account_id, person_id)]},
+            )
+        except httpx.HTTPError as exc:
+            raise TeamsError("Teams didn't answer.") from exc
+        if response.status_code >= 400:
+            raise TeamsError(f"Teams refused the chat ({response.status_code}): {response.text[:300]}")
+        return str(response.json()["id"])
+
+    async def in_team(self, row: MailWatchTeams, team_id: str) -> bool | None:
+        """Whether the connected account is a member of the team, without
+        which Teams refuses its posts; None when Microsoft won't say."""
+        try:
+            response = await self._http.get(
+                f"{GRAPH_BASE}/me/joinedTeams", params={"$select": "id"},
+                headers={"Authorization": f"Bearer {await self._token(row)}"},
+            )
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200:
+            return None
+        return any(t["id"] == team_id for t in response.json().get("value", []))
+
     async def _messages_url(self, row: MailWatchTeams, test_only: bool) -> str:
         """Where cards are posted: the chosen group chat or channel, or the
         test channel for a test-only card."""
