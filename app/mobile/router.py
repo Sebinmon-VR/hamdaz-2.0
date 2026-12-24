@@ -6,6 +6,11 @@ lists), so giving a team a module, or taking it away, changes everyone's phone
 at the next opening with no new app in the stores. A feature shown here is only
 a door: each route behind it still checks for itself.
 
+What belongs to Presales (its tasks, quotes and suppliers) is shown to Presales
+only. A grant made to another team, a super admin's reach, or being a named
+approver opens the route, but doesn't put another team's work on the phone; an
+approver has "Quotes to approve", which is their part of it.
+
 Everything else the app reads is the web's own API.
 """
 
@@ -29,6 +34,7 @@ from app.models.leave import LeaveRequest, LeaveStatus
 from app.models.notification import Notification
 from app.models.quotewatch import QuoteMail
 from app.models.quoting import QuoteStatus
+from app.models.team import Team, TeamMembership
 from app.payroll.access import Access as PayrollAccess
 from app.quotewatch import offers as quote_offers
 from app.quoting import service as quoting_service
@@ -37,6 +43,9 @@ from app.roles.deps import CurrentRoles
 
 router = APIRouter(prefix="/app", tags=["phone app"])
 Session = Annotated[AsyncSession, Depends(get_session)]
+
+#: The team whose work the sales screens are.
+PRESALES = "presales"
 
 
 class HomeOut(BaseModel):
@@ -55,6 +64,11 @@ async def home(user: CurrentUser, roles: CurrentRoles, session: Session,
     access = await access_service.effective_access(session, user_id=user.id, global_roles=roles)
     modules = {m["key"]: {p["key"] for p in m["pages"]} for m in access["modules"]}
     features, counts = ["holidays", "directory"], {}
+    teams = dict((await session.execute(
+        select(Team.slug, Team.name).join(TeamMembership, TeamMembership.team_id == Team.id)
+        .where(TeamMembership.user_id == user.id, Team.archived_at.is_(None))
+        .order_by(Team.name))).tuples().all())
+    presales = PRESALES in teams
 
     if "leave" in modules:
         features.append("leave")
@@ -65,10 +79,11 @@ async def home(user: CurrentUser, roles: CurrentRoles, session: Session,
                 .where(LeaveRequest.status == LeaveStatus.PENDING)) or 0
     if (await attendance_service.scope_for(session, user, roles)).manages_any:
         features.append("team_attendance")
-    if "my_tasks" in modules.get("proposals", ()):
+    if presales and "my_tasks" in modules.get("proposals", ()):
         features.append("tasks")
     if "quote_requests" in modules:
-        features += ["quotes", "suppliers", "quotes_found"]
+        if presales:
+            features += ["quotes", "suppliers", "quotes_found"]
         waiting = 0
         for quote in await quoting_service.listing(
                 session, status=QuoteStatus.PENDING_APPROVAL, viewer=user, viewer_roles=roles,
@@ -93,7 +108,7 @@ async def home(user: CurrentUser, roles: CurrentRoles, session: Session,
         select(func.count()).select_from(Notification)
         .where(Notification.user_id == user.id, Notification.read_at.is_(None))) or 0
     return HomeOut(name=user.display_name, email=user.email,
-                   teams=list(access.get("via_teams") or []), features=features, counts=counts)
+                   teams=list(teams.values()), features=features, counts=counts)
 
 
 class FoundItem(BaseModel):
