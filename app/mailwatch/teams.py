@@ -62,6 +62,7 @@ from app.auth.oidc import generate_pkce_pair
 from app.core.config import Settings, get_settings
 from app.core.mail import GRAPH_BASE, GraphMailer
 from app.core.security import sign
+from app.greetings import festive
 from app.mailwatch import assign
 from app.mailwatch.availability import away_reason
 from app.mailwatch.classify import (
@@ -650,6 +651,8 @@ class TeamsPoster:
         posts to the test channel whatever is chosen, and leaves the choice
         as it is."""
         url = await self._messages_url(row, test_only)
+        if card is not None:
+            card = await festive.dress(card)
         message = self._message(row, content_html, card, test_only)
         token = await self._token(row)
         mentioned = self._with_mention(message, row, mention, test_only)
@@ -679,7 +682,7 @@ class TeamsPoster:
         message, edited in place, where cards go now. A chat message needs
         Chat.ReadWrite; a channel one ChannelMessage.ReadWrite."""
         url = f"{await self._messages_url(row, test_only)}/{message_id}"
-        message = self._message(row, "", card, test_only)
+        message = self._message(row, "", await festive.dress(card), test_only)
         token = await self._token(row)
         mentioned = self._with_mention(message, row, mention, test_only)
         response = await self._http.patch(

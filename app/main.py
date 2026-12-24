@@ -89,6 +89,8 @@ from app.proposals.analytics import WorkloadCache
 from app.proposals.oversight import TeamTasksCache
 from app.proposals.router import router as proposals_router
 from app.proposals.sharepoint import SharePointProposals
+from app.greetings.router import router as greetings_router
+from app.greetings.service import GreetingWorker
 from app.quotewatch.router import router as quotewatch_router
 from app.quotewatch.worker import QuoteWatchWorker
 from app.quoting.mailer import QuoteMailer
@@ -299,6 +301,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     if settings.mailwatch_worker_on:
         app.state.quotewatch_worker.start()
+    # Greeting cards by email at a set time; one server sends them (production).
+    app.state.greeting_mailer = GraphMailer(settings, http)
+    app.state.greeting_worker = GreetingWorker(
+        factory=get_session_factory(), mailer=app.state.greeting_mailer, settings=settings,
+    )
+    if settings.mailwatch_worker_on:
+        app.state.greeting_worker.start()
     # The always-on agents: a task assigned to somebody starts their agent
     # (Nova, for presales), and runs a restart cut off are picked up. Off
     # unless AGENT_TRIGGERS_ENABLED is set — see app/agents/worker.py — and
@@ -335,6 +344,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.ariba_worker.stop()
         await app.state.mailwatch_worker.stop()
         await app.state.quotewatch_worker.stop()
+        await app.state.greeting_worker.stop()
         if app.state.agent_worker is not None:
             await app.state.agent_worker.stop()
         await app.state.itsupport_worker.stop()
@@ -440,6 +450,7 @@ def create_app() -> FastAPI:
     app.include_router(mailwatch_webhook_router, prefix=settings.api_prefix)
     app.include_router(mailwatch_router, prefix=settings.api_prefix)
     app.include_router(quotewatch_router, prefix=settings.api_prefix)
+    app.include_router(greetings_router, prefix=settings.api_prefix)
     app.include_router(suppliers_router, prefix=settings.api_prefix)
     # Teams posts to it with the bot service's signature, not a session.
     app.include_router(nova_router, prefix=settings.api_prefix)
