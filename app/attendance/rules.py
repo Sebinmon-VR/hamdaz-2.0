@@ -12,7 +12,7 @@ import ipaddress
 import math
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Final
+from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
 #: The office decides the clock. Payroll's country codes.
@@ -37,6 +37,12 @@ IN_OPENS: Final = timedelta(hours=3)
 OUT_CLOSES: Final = timedelta(hours=6)
 #: The day's summary goes to managers this long after their team's last end.
 SUMMARY_AFTER: Final = timedelta(hours=1)
+
+#: A check-in tapped with no signal is sent by the app when there is one: this
+#: late at most. Older than ``SENT_LATE`` it is flagged, for its time is the
+#: phone's word, not ours.
+LATE_SEND_UNTIL: Final = timedelta(hours=12)
+SENT_LATE: Final = timedelta(minutes=2)
 
 WEEKDAY_NAMES: Final = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 WEEK_MINUTES: Final = 7 * 24 * 60
@@ -125,6 +131,33 @@ def minutes_after(moment: datetime, due: datetime) -> int:
     return math.floor((moment - due).total_seconds() / 60)
 
 
+def tapped(tapped_at: datetime | None, now: datetime) -> tuple[datetime, bool] | None:
+    """When a mark was made and whether it reached us late; None when it is
+    too old to take. A phone whose clock runs ahead is given our time."""
+    if tapped_at is None or tapped_at > now - SENT_LATE:
+        return now, False
+    return None if now - tapped_at > LATE_SEND_UNTIL else (tapped_at, True)
+
+
+# ── an employee ID's PIN ───────────────────────────────────────────────
+
+#: Wrong PINs in a row before the ID needs a new one from the manager.
+PIN_LOCKS_AFTER: Final = 10
+#: A starting PIN sits in somebody's chat, so it doesn't work for long.
+STARTING_PIN_DAYS: Final = 7
+
+
+def pin_state(*, starting: bool, failed: int, set_at: datetime, now: datetime
+              ) -> Literal["starting", "old", "own", "locked"]:
+    """The manager's PIN (which lapses), the person's own, or one locked by
+    wrong tries."""
+    if failed >= PIN_LOCKS_AFTER:
+        return "locked"
+    if not starting:
+        return "own"
+    return "old" if now - set_at > timedelta(days=STARTING_PIN_DAYS) else "starting"
+
+
 # ── a mark ─────────────────────────────────────────────────────────────
 
 
@@ -207,7 +240,11 @@ FLAG_LABELS: Final = {
     "new_device": "Different phone or browser than usual",
     "shared_device": "Same phone as another person",
     "manager": "Added by a manager",
+    "sent_late": "Sent later (no signal), at the phone's own time",
+    "fake_location": "The phone said this location is not real",
     "other_phone": "Not the phone this person's link was first used on",
+    "face_failed": "The face didn't match, three times",
+    "no_face": "No face check",
 }
 
 

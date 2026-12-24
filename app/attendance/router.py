@@ -19,7 +19,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -933,6 +933,19 @@ class MyOut(BaseModel):
     name: str
     today: list[DayRowOut]
     recent: list[DayRowOut]
+    #: The phone app may keep a tap made with no signal and send it later.
+    takes_late: bool = True
+    #: Their face is set up.
+    face: bool = False
+    #: It hasn't matched on this phone yet, so a check-in here asks for it.
+    ask_face: bool = False
+    #: They have a Hamdaz account, so the app can offer the rest of it.
+    account: bool = True
+    #: Their employee ID for the app, when they were given one.
+    uid: str | None = None
+    #: Blue or pink, as the Organisation page has them: the app's face scan
+    #: wears it.
+    colour: Literal["blue", "pink"] | None = None
 
 
 @router.get("/my", response_model=MyOut, summary="My day, and my last two weeks")
@@ -955,6 +968,12 @@ class MarkIn(BaseModel):
     longitude: float = Field(ge=-180, le=180)
     accuracy_m: float | None = Field(default=None, ge=0, le=1_000_000)
     note: str | None = Field(default=None, max_length=300)
+    #: The phone app's: when it was tapped (no signal then), and whether the
+    #: phone says its location is a fake one.
+    tapped_at: AwareDatetime | None = None
+    mocked: bool = False
+    #: The face check just made for it (``attendance.faces``).
+    face: str | None = Field(default=None, max_length=1000)
 
 
 class MarkResult(BaseModel):
@@ -979,6 +998,8 @@ async def mark(payload: MarkIn, request: Request, user: AttendanceUser,
             data=service.MarkInput(schedule_id=payload.schedule_id, kind=payload.kind,
                                    latitude=payload.latitude, longitude=payload.longitude,
                                    accuracy_m=payload.accuracy_m, note=payload.note),
+            # Their face is set up for the app; this page can't ask for it.
+            extra_flags=["no_face"] if await service.has_face(session, user.id) else [],
         )
     except AttendanceError as exc:
         raise _fail(exc) from exc

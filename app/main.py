@@ -22,11 +22,14 @@ from app.ariba.mailer import AribaMailer
 from app.ariba.router import router as ariba_router
 from app.ariba.worker import AribaWorker
 from app.assignment.router import router as assignment_router
+from app.attendance.faces_router import router as attendance_faces_router
+from app.attendance.ids import router as attendance_ids_router
 from app.attendance.links import router as attendance_links_router
 from app.attendance.page import router as attendance_page_router
 from app.attendance.people import router as attendance_people_router
 from app.attendance.router import router as attendance_router
 from app.auth.oidc import EntraOIDC
+from app.auth.phone import router as auth_phone_router
 from app.auth.router import router as auth_router
 from app.bcd.mailer import BcdMailer
 from app.bcd.router import router as bcd_router
@@ -71,6 +74,7 @@ from app.mailwatch.teams import TeamsPoster
 from app.mailwatch.worker import MailWatchWorker
 from app.meetings.calendar import GraphCalendar
 from app.meetings.router import router as meetings_router
+from app.mobile.router import router as mobile_router
 from app.notifications.router import router as notifications_router
 from app.nova.bot import TeamsBot
 from app.nova.chat import NovaChat
@@ -382,6 +386,8 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(auth_router, prefix=settings.api_prefix)
+    app.include_router(auth_phone_router, prefix=settings.api_prefix)
+    app.include_router(mobile_router, prefix=settings.api_prefix)
     app.include_router(directory_router, prefix=settings.api_prefix)
     app.include_router(roles_router, prefix=settings.api_prefix)
     app.include_router(teams_router, prefix=settings.api_prefix)
@@ -407,6 +413,8 @@ def create_app() -> FastAPI:
     # frontend: see app/attendance/page.py for why.
     app.include_router(attendance_page_router, prefix=settings.api_prefix)
     app.include_router(attendance_links_router, prefix=settings.api_prefix)
+    app.include_router(attendance_faces_router, prefix=settings.api_prefix)
+    app.include_router(attendance_ids_router, prefix=settings.api_prefix)
     # Before the main attendance router: "/attendance/people" is its own.
     app.include_router(attendance_people_router, prefix=settings.api_prefix)
     app.include_router(attendance_router, prefix=settings.api_prefix)

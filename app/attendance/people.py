@@ -18,14 +18,20 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attendance import links, service
 from app.attendance.router import ManagerScope, Session, _team
 from app.auth.deps import CurrentUser
 from app.core.config import Settings, get_settings
-from app.models.attendance import AttendancePerson, AttendanceSchedule, AttendanceSite
+from app.models.attendance import (
+    AttendanceFace,
+    AttendanceLogin,
+    AttendancePerson,
+    AttendanceSchedule,
+    AttendanceSite,
+)
 from app.models.user import User
 from app.teams import service as teams_service
 
@@ -195,6 +201,9 @@ async def update_person(person_id: uuid.UUID, payload: PersonPatch, user: Curren
         person.whatsapp = _number(payload.whatsapp, office)
     if "is_active" in fields and payload.is_active is not None:
         person.is_active = payload.is_active
+        if not person.is_active:  # nor are their face and ID for the phone app kept
+            for kept in (AttendanceFace, AttendanceLogin):
+                await session.execute(delete(kept).where(kept.person_id == person.id))
     person.updated_by_id = user.id
     await session.flush()
     return _out(person, settings)

@@ -31,3 +31,6 @@ Pillow>=11.0
 # through local OCR — no model, no network, about 10–40 s a page on a CPU.
 # Uncomment to install; without it a scan is declined with "type it in".
 # rapidocr-onnxruntime>=1.3
+# Finds and compares faces for the attendance phone app (app/attendance/faces.py), on
+# this server. Headless: no display libraries, which Azure's image doesn't have.
+opencv-python-headless>=4.10

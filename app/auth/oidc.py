@@ -66,7 +66,11 @@ class EntraOIDC:
 
     # ── step 1: send the browser to Microsoft ──────────────────────────
 
-    def authorization_url(self, *, state: str, nonce: str, code_challenge: str) -> str:
+    def authorization_url(
+        self, *, state: str, nonce: str, code_challenge: str, choose_account: bool = False
+    ) -> str:
+        """``choose_account``: Microsoft asks which account, even when it already
+        knows one, instead of signing the last person in without a word."""
         query = urlencode(
             {
                 "client_id": self._settings.azure_client_id,
@@ -79,6 +83,7 @@ class EntraOIDC:
                 "code_challenge": code_challenge,
                 "code_challenge_method": "S256",
             }
+            | ({"prompt": "select_account"} if choose_account else {})
         )
         return f"{self._settings.authority}/oauth2/v2.0/authorize?{query}"
 

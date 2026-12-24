@@ -27,10 +27,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.assignment import AssignmentPolicy
+from app.models.attendance import AttendanceFace, AttendanceLogin, AttendancePerson
 from app.models.employment import EmployeeExit, EmploymentEvent, ExitKind
 from app.models.payroll import PayrollEmployee, PayrollEvent
 from app.models.team import Team, TeamMembership
@@ -350,6 +351,10 @@ async def _end_access(
     if not user.is_active:
         return  # already off by somebody else's hand; nothing to log or undo
     user.is_active = False
+    # Their face code and ID for the phone app have no use after they leave.
+    for kept in (AttendanceFace, AttendanceLogin):
+        await session.execute(delete(kept).where(kept.person_id.in_(
+            select(AttendancePerson.id).where(AttendancePerson.user_id == user.id))))
     session.add(
         EmploymentEvent(
             user_id=user.id,

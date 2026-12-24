@@ -28,6 +28,7 @@ from sqlalchemy.orm import aliased
 from app.attendance import rules
 from app.models.attendance import (
     AttendanceExcuse,
+    AttendanceFace,
     AttendanceMark,
     AttendancePerson,
     AttendanceSchedule,
@@ -109,6 +110,27 @@ async def require_team(session: AsyncSession, scope: Scope, team_id: uuid.UUID) 
     if team is None:
         raise AttendanceError("No such team.", 404)
     return team
+
+
+async def person_row(session: AsyncSession, user: User) -> AttendancePerson:
+    """An account holder's attendance row, made when they have none yet."""
+    query = select(AttendancePerson).where(AttendancePerson.user_id == user.id)
+    if (found := await session.scalar(query)) is not None:
+        return found
+    person = AttendancePerson(user_id=user.id, created_by_id=user.id)
+    person.user = user
+    try:
+        async with session.begin_nested():
+            session.add(person)
+    except IntegrityError:  # made by another phone this very moment
+        return (await session.scalars(query)).unique().one()
+    return person
+
+
+async def has_face(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    return await session.scalar(
+        select(AttendanceFace.id).join(AttendancePerson)
+        .where(AttendancePerson.user_id == user_id)) is not None
 
 
 async def is_member(session: AsyncSession, team_id: uuid.UUID, user_id: uuid.UUID) -> bool:
@@ -442,6 +464,10 @@ class MarkInput:
     longitude: float
     accuracy_m: float | None
     note: str | None = None
+    #: When it was tapped, from the app that kept it while there was no signal.
+    tapped_at: datetime | None = None
+    #: The phone itself said the location comes from a fake-GPS app (Android).
+    mocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,16 +529,23 @@ async def make_mark(session: AsyncSession, *, user: User | None = None, who: Who
         raise AttendanceError("This schedule is switched off. Ask your manager.", 409)
     if site.latitude is None or site.longitude is None:
         raise AttendanceError(f"{site.name}'s location isn't set yet. Ask your manager.", 409)
-    day = _day_now(schedule, now)
+    when = rules.tapped(data.tapped_at, now)
+    if when is None:
+        raise AttendanceError("That was tapped too long ago to send. Ask your manager to add "
+                              "it.", 409)
+    moment, sent_late = when
+    day = _day_now(schedule, moment)
     if day is None:
         raise AttendanceError(f"You're not on the schedule at {site.name} today.", 409)
 
     start_at, end_at = rules.span(day, schedule.starts_at, schedule.ends_at, site.office)
     existing = await _existing(session, schedule.id, day)
-    why_not = rules.may_mark(data.kind, now=now, start_at=start_at, end_at=end_at,
+    why_not = rules.may_mark(data.kind, now=moment, start_at=start_at, end_at=end_at,
                              has_in=MarkKind.IN in existing, has_out=MarkKind.OUT in existing)
     if why_not:
         raise AttendanceError(why_not, 409)
+    if data.kind == MarkKind.OUT and moment <= existing[MarkKind.IN].at:
+        raise AttendanceError("The check-out has to be after the check-in.", 409)
 
     place = rules.where(lat=data.latitude, lon=data.longitude, accuracy=data.accuracy_m,
                         site_lat=site.latitude, site_lon=site.longitude,
@@ -527,8 +560,8 @@ async def make_mark(session: AsyncSession, *, user: User | None = None, who: Who
     mark = AttendanceMark(
         user_id=who.user_id, person_id=who.person_id, team_id=schedule.team_id,
         schedule_id=schedule.id, site_id=site.id,
-        site_name=site.name, work_date=day, kind=data.kind, at=now, recorded_at=now,
-        source=MarkSource.PHONE, due_at=due, minutes_from_due=rules.minutes_after(now, due),
+        site_name=site.name, work_date=day, kind=data.kind, at=moment, recorded_at=now,
+        source=MarkSource.PHONE, due_at=due, minutes_from_due=rules.minutes_after(moment, due),
         latitude=data.latitude, longitude=data.longitude, accuracy_m=data.accuracy_m,
         distance_m=round(place.distance_m, 1), inside=place.inside,
         ip=client.ip, user_agent=(client.user_agent or "")[:400] or None,
@@ -538,6 +571,7 @@ async def make_mark(session: AsyncSession, *, user: User | None = None, who: Who
             office_ips=rules.parse_ips(site.office_ips), device=client.device,
             usual_devices=await _usual_devices(session, who),
             shared_device=await _shared_device(session, who, client.device, now))
+        + ["sent_late"] * sent_late + ["fake_location"] * data.mocked
         + [f for f in extra_flags if f],
         note=(data.note or "").strip()[:300] or None,
     )

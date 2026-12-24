@@ -32,6 +32,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     SmallInteger,
     String,
     Text,
@@ -194,6 +195,76 @@ class AttendancePerson(Base, UUIDPrimaryKey, Timestamped):
         return f"<AttendancePerson {self.display_name!r}>"
 
 
+class AttendanceFace(Base, UUIDPrimaryKey, Timestamped):
+    """One person's face code, for the phone app (``attendance.faces``).
+
+    A code is 128 numbers worked out from photos; they can't be made from it,
+    and no check-in photo is kept. Made only once the person has agreed, by
+    their manager or by themselves in the app, and gone with the person.
+    """
+
+    __tablename__ = "attendance_faces"
+    __table_args__ = (UniqueConstraint("person_id", name="uq_attendance_face_person"),)
+
+    person_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("attendance_people.id", ondelete="CASCADE"), nullable=False
+    )
+    #: From the photo they were set up with.
+    code: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    #: From the last scan on their own phone that matched ``code``.
+    scan: Mapped[bytes | None] = mapped_column(LargeBinary)
+    scanned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: The phone it last matched on. Check-ins from there don't ask again.
+    phone: Mapped[str | None] = mapped_column(String(64))
+    #: The Organisation page photo it was made from; None for one taken here.
+    org_person_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("org_people.id", ondelete="SET NULL")
+    )
+    #: When the person agreed to it.
+    agreed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    added_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+
+class AttendanceLogin(Base, UUIDPrimaryKey, Timestamped):
+    """One person's employee ID and PIN for the phone app (``attendance.ids``).
+
+    It opens their attendance and nothing else. A manager gives the ID with a
+    starting PIN; the person replaces that with their own, or with their face.
+    """
+
+    __tablename__ = "attendance_logins"
+    __table_args__ = (
+        UniqueConstraint("person_id", name="uq_attendance_login_person"),
+        UniqueConstraint("uid_key", name="uq_attendance_login_uid"),
+    )
+
+    person_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("attendance_people.id", ondelete="CASCADE"), nullable=False
+    )
+    #: As it is shown: "HZ-IN-001", "1004".
+    uid: Mapped[str] = mapped_column(String(24), nullable=False)
+    #: As it is compared, letters and digits only: "HZIN001".
+    uid_key: Mapped[str] = mapped_column(String(24), nullable=False)
+    #: Salt and hash; the PIN itself is never kept.
+    pin: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    #: Still the one the manager gave, which lapses.
+    starting: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    pin_set_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    #: Wrong PINs in a row, and until when to wait after a few.
+    failed: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    wait_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    added_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+
+
 class AttendanceSchedule(Base, UUIDPrimaryKey, Timestamped):
     """One person at one workplace on some weekdays, between two times.
 
@@ -321,12 +392,13 @@ class AttendanceMark(Base, UUIDPrimaryKey):
     #: The day in the workplace's own clock.
     work_date: Mapped[date] = mapped_column(Date, nullable=False)
     kind: Mapped[str] = mapped_column(String(3), nullable=False)
-    #: The server's time for a phone mark (the phone's clock is never asked);
-    #: the time the manager gave for one of theirs.
+    #: The server's time for a phone mark; the phone's own only when the app
+    #: sent it later for want of a signal (flagged ``sent_late``). The time
+    #: the manager gave for one of theirs.
     at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    #: When the row was written: equal to ``at`` for a phone mark.
+    #: When the row was written: equal to ``at`` for a phone mark sent at once.
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -353,7 +425,8 @@ class AttendanceMark(Base, UUIDPrimaryKey):
     #: A random id kept in a cookie on the browser that marked.
     device: Mapped[str | None] = mapped_column(String(64))
     #: outside, low_accuracy, office_network, new_device, shared_device,
-    #: other_phone (a personal link used on another phone than its first).
+    #: other_phone (a personal link used on another phone than its first),
+    #: sent_late, fake_location (the phone app's).
     flags: Mapped[list[str]] = mapped_column(
         JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False
     )

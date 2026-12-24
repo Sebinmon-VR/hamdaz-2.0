@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth import phone
 from app.auth.deps import SESSION_AUDIENCE, CurrentUser
 from app.auth.oidc import AuthError, EntraOIDC, generate_pkce_pair
 from app.auth.schemas import UserOut
@@ -80,13 +81,21 @@ async def login(
     settings: Annotated[Settings, Depends(get_settings)],
     oidc: Annotated[EntraOIDC, Depends(get_oidc)],
     next: Annotated[str | None, Query(description="Path to return to, must be relative")] = None,
+    app: Annotated[str | None, Query(description="The phone app's address to return to")] = None,
+    challenge: Annotated[str | None, Query(description="With app: its secret's S256 hash")] = None,
 ) -> RedirectResponse:
+    app_back = phone.return_address(app, settings)
+    if app and (app_back is None or not phone.valid_challenge(challenge)):
+        return _login_failed(settings, "bad_app_sign_in")
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
-    verifier, challenge = generate_pkce_pair()
+    verifier, our_challenge = generate_pkce_pair()
 
+    # A phone on a site is shared: whoever signed in last must not be signed in
+    # again by itself for the next person.
+    asks = {"choose_account": True} if app_back else {}
     response = RedirectResponse(
-        oidc.authorization_url(state=state, nonce=nonce, code_challenge=challenge),
+        oidc.authorization_url(state=state, nonce=nonce, code_challenge=our_challenge, **asks),
         status_code=status.HTTP_307_TEMPORARY_REDIRECT,
     )
     # The verifier and nonce must survive the round trip to Microsoft without
@@ -97,6 +106,8 @@ async def login(
     # app/attendance/page.py), so its sign-in comes back here.
     if _api_page(target, settings):
         claims["back"] = "api"
+    if app_back:
+        claims |= {"app": app_back, "app_challenge": challenge}
     _set_cookie(
         response,
         settings.login_state_cookie_name,
@@ -122,6 +133,24 @@ def _login_failed(settings: Settings, reason: str) -> RedirectResponse:
     return response
 
 
+def _to_app(settings: Settings, address: str) -> Response:
+    """Out of the phone's browser and back into the app; no web session."""
+    response = phone.way_back(address)
+    _clear_cookie(response, settings.login_state_cookie_name, settings)
+    return response
+
+
+def _app_waiting(request: Request, settings: Settings) -> str | None:
+    """The phone app's address, when it is the app that began this sign-in."""
+    raw = request.cookies.get(settings.login_state_cookie_name)
+    try:
+        begun = verify(raw, secret=settings.session_secret, audience=LOGIN_STATE_AUDIENCE) \
+            if raw else {}
+    except InvalidTokenError:
+        return None
+    return phone.return_address(begun.get("app"), settings)
+
+
 @router.get("/callback", summary="Microsoft redirects here after sign-in")
 async def callback(
     request: Request,
@@ -131,12 +160,20 @@ async def callback(
     code: Annotated[str | None, Query()] = None,
     state: Annotated[str | None, Query()] = None,
     error: Annotated[str | None, Query()] = None,
-) -> RedirectResponse:
+) -> Response:
+    app_back = _app_waiting(request, settings)
+
+    def failed(reason: str) -> Response:
+        """Back to wherever they started: the phone app, or the web's sign-in page."""
+        if app_back:
+            return _to_app(settings, phone.refuse(app_back, reason))
+        return _login_failed(settings, reason)
+
     # The user cancelled, or Entra refused (no consent, blocked by CA policy).
     if error:
-        return _login_failed(settings, error)
+        return failed(error)
     if not code or not state:
-        return _login_failed(settings, "missing_code")
+        return failed("missing_code")
 
     raw_state_cookie = request.cookies.get(settings.login_state_cookie_name)
     if not raw_state_cookie:
@@ -153,7 +190,7 @@ async def callback(
     # CSRF check: the state Entra echoed back must match the one we issued to
     # this browser. compare_digest keeps the comparison constant-time.
     if not secrets.compare_digest(str(login_state.get("state", "")), state):
-        return _login_failed(settings, "state_mismatch")
+        return failed("state_mismatch")
 
     # A super admin connecting the IT Support account for its Teams agent.
     if login_state.get("purpose") == "itsupport":
@@ -177,11 +214,15 @@ async def callback(
         identity = await oidc.verify_id_token(id_token, nonce=login_state["nonce"])
     except AuthError:
         # Detail goes to the logs, not the query string.
-        return _login_failed(settings, "sign_in_failed")
+        return failed("sign_in_failed")
 
     user = await upsert_user(session, identity)
     if not user.is_active:
-        return _login_failed(settings, "account_disabled")
+        return failed("account_disabled")
+    if app_back:
+        await session.commit()  # someone's first sign-in: the app asks for them next
+        return _to_app(settings, phone.hand_over(
+            user, back=app_back, challenge=login_state["app_challenge"], settings=settings))
 
     target = _safe_next(login_state.get("next"))
     # Relative, so it resolves against this API's own address.
