@@ -752,7 +752,15 @@ class Settings(BaseSettings):
         default_factory=lambda: ["http://localhost:3000"]
     )
 
-    @field_validator("cors_origins", mode="before")
+    #: The phone app in Safari, for iPhones: where its web version is served.
+    #: That address may call the API with a phone sign-in (never with the web's
+    #: cookie, app/core/public.py) and take a Microsoft sign-in (app/auth/phone.py).
+    #: Comma-separated; blank switches it off.
+    phone_web_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["https://hamdaz-attendance--iphone.expo.app"]
+    )
+
+    @field_validator("cors_origins", "phone_web_origins", mode="before")
     @classmethod
     def _split_origins(cls, v: object) -> object:
         # Env vars arrive as a string; a JSON array also has to keep working.

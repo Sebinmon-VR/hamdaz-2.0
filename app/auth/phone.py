@@ -61,7 +61,8 @@ _SEEN_EVERY: Final = timedelta(hours=6)
 DEVICE_HEADER: Final = "x-hamdaz-device"
 
 #: The app's own address, and nothing else: whoever this redirects to is handed
-#: a sign-in. Expo Go's ``exp://`` is any laptop's, so only off production.
+#: a sign-in. Expo Go's ``exp://`` is any laptop's, so only off production. The
+#: Safari version comes back to its own front page (``phone_web_origins``).
 _APP: Final = re.compile(r"^hamdazattendance://[\w./-]{0,80}$")
 _EXPO_GO: Final = re.compile(r"^exp://[\w.:-]{1,80}(/--/[\w/-]{0,60})?$")
 _CHALLENGE: Final = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -71,6 +72,8 @@ def return_address(value: str | None, settings: Settings) -> str | None:
     if not value:
         return None
     if _APP.match(value) or (settings.environment != "production" and _EXPO_GO.match(value)):
+        return value
+    if value in {f"{origin}/" for origin in settings.phone_web_origins}:
         return value
     return None
 

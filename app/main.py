@@ -370,6 +370,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        phone_web=settings.phone_web_origins,
     )
 
     @app.exception_handler(Exception)
@@ -392,6 +393,8 @@ def create_app() -> FastAPI:
                 "Access-Control-Allow-Credentials": "true",
                 "Vary": "Origin",
             }
+        elif origin and origin in settings.phone_web_origins:
+            headers = {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
         reason = f"{type(exc).__name__}: {exc}".strip(": ")[:600]
         return JSONResponse(
             {"detail": f"The server hit an error it did not expect. {reason}"},

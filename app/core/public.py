@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from typing import Final
+from collections.abc import Sequence
+from typing import Any, Final
 
 from fastapi import Request, Response
+from starlette.datastructures import Headers
 from starlette.middleware.cors import CORSMiddleware
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 #: Headers on everything a public router serves. The CSP is the important one
 #: for the careers router's hosted page: it is entirely self-contained, so
@@ -96,10 +98,26 @@ class ErpCORS(CORSMiddleware):
     it, but it is not what the public door means to say, so those paths answer
     with ``harden``'s headers alone. They take simple posts only, so no
     preflight ever needs the middleware either.
+
+    ``phone_web``: where the phone app's Safari version is served. It signs in
+    as the app does, with a token it sends itself, so it is answered without
+    credentials: a page there can't act with somebody's web sign-in.
     """
 
+    def __init__(self, app: ASGIApp, *, phone_web: Sequence[str] = (), **rest: Any) -> None:
+        super().__init__(app, **rest)
+        self._phone_web = frozenset(phone_web)
+        self._phone = CORSMiddleware(
+            app, allow_origins=list(phone_web), allow_credentials=False, max_age=3600,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+            allow_headers=["Authorization", "Content-Type", "X-Hamdaz-Device", "X-Hamdaz-App"])
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope["path"].startswith(UNCREDENTIALED_PREFIXES):
-            await self.app(scope, receive, send)
-            return
+        if scope["type"] == "http":
+            if scope["path"].startswith(UNCREDENTIALED_PREFIXES):
+                await self.app(scope, receive, send)
+                return
+            if Headers(scope=scope).get("origin") in self._phone_web:
+                await self._phone(scope, receive, send)
+                return
         await super().__call__(scope, receive, send)
