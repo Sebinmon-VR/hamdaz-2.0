@@ -139,10 +139,13 @@ def stamp(body: Any, now: datetime) -> Any:
     if not isinstance(body, dict):
         return body
     out: dict[str, Any] = {}
+    # A task's "deadline" is its raw BCD under another name (ProposalTask.deadline):
+    # read as a plain UTC time it said a second, wrong time beside the right one.
+    closing = {body[k] for k in RAW_BCD if isinstance(body.get(k), str)}
     for key, value in body.items():
         out[key] = stamp(value, now)
         if isinstance(value, str) and f"{key}_said" not in body and (
-                words := _said_value(str(key), value, now)):
+                words := _said_value("BCD" if value in closing else str(key), value, now)):
             out[f"{key}_said"] = words
     return out
 

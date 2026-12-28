@@ -30,6 +30,9 @@ from app.attendance import service as attendance_service
 from app.auth.deps import CurrentUser
 from app.core.db import get_session
 from app.leave import service as leave_service
+from app.mobile.assistant import PhoneAssistant
+from app.mobile.assistant_router import get_assistant
+from app.mobile.assistant_router import router as assistant_router
 from app.models.leave import LeaveRequest, LeaveStatus
 from app.models.notification import Notification
 from app.models.quotewatch import QuoteMail
@@ -42,6 +45,7 @@ from app.roles.catalogue import FINANCE_ROLES
 from app.roles.deps import CurrentRoles
 
 router = APIRouter(prefix="/app", tags=["phone app"])
+router.include_router(assistant_router)
 Session = Annotated[AsyncSession, Depends(get_session)]
 
 #: The team whose work the sales screens are.
@@ -60,7 +64,8 @@ class HomeOut(BaseModel):
 
 @router.get("/home", response_model=HomeOut, summary="The phone app: my screens, and what waits")
 async def home(user: CurrentUser, roles: CurrentRoles, session: Session,
-               payroll: PayrollAccess) -> HomeOut:
+               payroll: PayrollAccess,
+               assistant: Annotated[PhoneAssistant, Depends(get_assistant)]) -> HomeOut:
     access = await access_service.effective_access(session, user_id=user.id, global_roles=roles)
     modules = {m["key"]: {p["key"] for p in m["pages"]} for m in access["modules"]}
     features, counts = ["holidays", "directory"], {}
@@ -103,6 +108,8 @@ async def home(user: CurrentUser, roles: CurrentRoles, session: Session,
         features.append("payroll")
     if roles & FINANCE_ROLES:
         features.append("finance")
+    if await assistant.on():
+        features.append("assistant")
 
     counts["unread"] = await session.scalar(
         select(func.count()).select_from(Notification)

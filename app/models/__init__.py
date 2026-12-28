@@ -2,6 +2,7 @@ from app.models.access import Module, ModulePage, TeamModuleAccess, TeamPageAcce
 from app.models.agent import AgentRun, UserAgent
 from app.models.analytics import AnalyticsRun, LiveScore, UserAnalytics
 from app.models.ariba import AribaBcdFix, AribaEvent, AribaState
+from app.models.app_assistant import AppAssistantMessage
 from app.models.app_session import AppSession
 from app.models.assignment import AssignmentPolicy
 from app.models.attendance import (
@@ -150,6 +151,7 @@ from app.models.supplier import Supplier, SupplierMailRead, SupplierOffer, Suppl
 from app.models.zoho import ZohoToken
 
 __all__ = [
+    "AppAssistantMessage",
     "AppSession",
     "AttendanceFace",
     "AttendanceLogin",

@@ -98,6 +98,11 @@ CATALOGUE: Final[tuple[Feature, ...]] = (
             "Answers about customer POs from the project tracker.", "Answers", True),
     Feature("whos_in", "Who's in today", "Answers who's on leave today or this week.",
             "Answers", True),
+    Feature("phone_assistant", "Assistant in the phone app",
+            "The Assistant page in the Hamdaz phone app, for everyone who signs in with "
+            "Microsoft: it answers from the ERP with that person's own access. Any change waits "
+            "for their Yes. Someone with an employee ID and PIN has attendance only.",
+            "Answers", True),
     # ── orders, enquiries, people ──
     Feature("delivery_watch", "PO delivery dates",
             "Tells a PO's owner when its delivery date is near and it isn't delivered.",

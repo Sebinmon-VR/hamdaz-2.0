@@ -35,7 +35,8 @@ PAGES: Final = (
     "/projects/portfolio", "/proposals/my-tasks", "/quote-requests", "/quote-requests/[id]",
     "/quote-requests/new", "/quote-requests/queue", "/quotes", "/quotes/[id]", "/reminders",
     "/reminders/[id]", "/reports", "/reports/[id]", "/reports/new", "/reports/overview",
-    "/settings", "/teams", "/teams/[slug]", "/teams/[slug]/dashboard", "/teams/[slug]/members",
+    "/settings", "/suppliers", "/teams", "/teams/[slug]", "/teams/[slug]/dashboard",
+    "/teams/[slug]/members",
     "/teams/[slug]/projects", "/teams/[slug]/proposals", "/teams/[slug]/reports", "/tenders",
     "/website-enquiries", "/website-enquiries/[id]", "/",
 )
