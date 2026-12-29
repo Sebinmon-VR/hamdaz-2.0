@@ -110,6 +110,8 @@ async def home(user: CurrentUser, roles: CurrentRoles, session: Session,
         features.append("finance")
     if await assistant.on():
         features.append("assistant")
+        if await assistant.talks():
+            features.append("voice")
 
     counts["unread"] = await session.scalar(
         select(func.count()).select_from(Notification)

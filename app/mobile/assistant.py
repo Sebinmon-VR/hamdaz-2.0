@@ -53,6 +53,7 @@ from app.itsupport import lookups as lookups_mod
 from app.itsupport import settings as settings_mod
 from app.itsupport.brain import Brain, Person, Plan, Step, Turn
 from app.itsupport.erp import ERP, Answer, access_for
+from app.mobile import voice
 from app.models.app_assistant import AppAssistantMessage as Message
 from app.models.team import Team, TeamMembership
 from app.models.user import User
@@ -94,6 +95,8 @@ _DOING: Final = {
 #: How hard Claude thinks over one: someone is waiting with a phone in their hand
 #: (tried 2026-12-28: up to 20 s for a plain question at IT Support's "high").
 EFFORT: Final = "medium"
+#: Said aloud, a silence is longer than it is on a screen.
+EFFORT_ALOUD: Final = "low"
 
 #: A step's own words are read by a person: no ids in them.
 _UUID: Final = re.compile(r"\s*\(?\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b\)?", re.I)
@@ -308,6 +311,7 @@ class PhoneAssistant:
         self._app = app
         self._settings = settings
         self._factory = factory
+        self._http = http
         self._erp = ERP(app, settings)
         text_model = getattr(app.state, "text_model", None) or TextModel(settings, http)
         self.brain = PhoneBrain(
@@ -323,6 +327,8 @@ class PhoneAssistant:
         self._work: dict[str, work.Work] = {}
         #: Answers being written, kept so they aren't collected.
         self._running: set[asyncio.Task[None]] = set()
+        #: First words of answers, by what they say.
+        self._begun: dict[str, asyncio.Task[bytes]] = {}
 
     @property
     def _sharepoint(self) -> Any:
@@ -346,6 +352,44 @@ class PhoneAssistant:
                     self._erp.reload_modes()
         return features.on(self._settings, FEATURE) and self.brain.configured
 
+    # ── its voice (``mobile.voice``) ──────────────────────────────────
+
+    async def talks(self) -> bool:
+        """Whether it can be talked with: it is on, and the voice's keys are there."""
+        return await self.on() and voice.ready(self._settings)
+
+    async def hear(self, sound: bytes) -> str:
+        return await voice.hear(self._http, self._settings, sound)
+
+    async def say(self, words: str) -> bytes:
+        """In its voice; what ``_ready_to_say`` has begun already is waited for."""
+        if (begun := self._begun.pop(words, None)) is not None:
+            try:
+                return await begun
+            except (RuntimeError, httpx.HTTPError):
+                pass  # tried once more
+        return await voice.say(self._http, self._settings, words)
+
+    def _ready_to_say(self, out: dict[str, Any]) -> None:
+        """The first words of an answer, made while it is still being saved."""
+        words = voice.parts(out["text"], listed=bool(out.get("rows")), asks=bool(out.get("plan")))
+        if words and voice.ready(self._settings):
+            while len(self._begun) >= 20:  # never asked for
+                self._begun.pop(next(iter(self._begun))).cancel()
+            made = asyncio.create_task(voice.say(self._http, self._settings, words[0]))
+            made.add_done_callback(lambda t: t.cancelled() or t.exception())
+            self._begun[words[0]] = made
+
+    async def line(self, name: str) -> bytes:
+        return await voice.line(self._http, self._settings, name)
+
+    async def yes_to_tap(self, session: AsyncSession, user_id: uuid.UUID, heard: str) -> bool:
+        """A yes that was said to a change still waiting: it has to be tapped."""
+        if _YES.fullmatch(heard) is None:
+            return False
+        asked = await self._asked(session, user_id)
+        return asked is not None and datetime.now(UTC) - asked.created_at < YES_WITHIN
+
     # ── the conversation ──────────────────────────────────────────────
 
     async def messages(self, session: AsyncSession, user_id: uuid.UUID, *,
@@ -359,9 +403,10 @@ class PhoneAssistant:
         return list(reversed(rows))
 
     async def send(self, session: AsyncSession, user: User, words: str,
-                   client_id: str | None) -> None:
+                   client_id: str | None, *, aloud: bool = False) -> None:
         """Their message kept, and its answer begun. The same one sent again
-        (a poor signal) is taken once."""
+        (a poor signal) is taken once. ``aloud``: it was said, and the answer
+        will be."""
         if client_id and await session.scalar(select(Message.id).where(
                 Message.user_id == user.id, Message.client_id == client_id)):
             return
@@ -391,7 +436,7 @@ class PhoneAssistant:
         except IntegrityError:
             await session.rollback()  # the same message, arriving twice at once
             return
-        await self._begin(session, user, words, plan, note)
+        await self._begin(session, user, words, plan, note, aloud)
 
     async def answer(self, session: AsyncSession, user: User, message_id: uuid.UUID,
                      yes: bool) -> None:
@@ -444,7 +489,7 @@ class PhoneAssistant:
             .execution_options(synchronize_session=False))
 
     async def _begin(self, session: AsyncSession, user: User, words: str, plan: Plan | None,
-                     note: str) -> None:
+                     note: str, aloud: bool = False) -> None:
         """The answer's own message, "working", and the writing of it. Saved
         before the writing starts, as that uses its own sessions."""
         made = Message(user_id=user.id, author="assistant", state="working",
@@ -457,7 +502,7 @@ class PhoneAssistant:
         n, message_id = made.n, made.id
         who = (user.id, user.email, user.display_name)
         await session.commit()
-        task = asyncio.create_task(self._write(message_id, n, who, words, plan, note),
+        task = asyncio.create_task(self._write(message_id, n, who, words, plan, note, aloud),
                                    name="phone-assistant")
         self._running.add(task)
         task.add_done_callback(self._running.discard)
@@ -471,14 +516,14 @@ class PhoneAssistant:
     # ── one answer ────────────────────────────────────────────────────
 
     async def _write(self, message_id: uuid.UUID, n: int, who: tuple[uuid.UUID, str, str],
-                     words: str, plan: Plan | None, note: str) -> None:
+                     words: str, plan: Plan | None, note: str, aloud: bool) -> None:
         started = time.monotonic()
         user_id, email, name = who
         first = talk.first_name(self._settings, email, name)
         out: dict[str, Any]
         try:
             out = await asyncio.wait_for(
-                self._think(message_id, n, user_id, email, first, words, plan, note),
+                self._think(message_id, n, user_id, email, first, words, plan, note, aloud),
                 ANSWER_SECONDS)
         except TimeoutError:
             out = {"state": "failed", "text": "That took too long, so I stopped. Try asking for "
@@ -488,6 +533,8 @@ class PhoneAssistant:
             out = {"state": "failed", "text": "Something went wrong on my side. Please try again."
                    + (" Check whether the change was made first." if plan else "")}
             del exc
+        if aloud:
+            self._ready_to_say(out)
         took = int((time.monotonic() - started) * 1000)
         try:
             await self._save(message_id, **({"state": "done", "doing": None} | out),
@@ -498,7 +545,8 @@ class PhoneAssistant:
                     out.get("written_by") or out.get("state"))
 
     async def _think(self, message_id: uuid.UUID, n: int, user_id: uuid.UUID, email: str,
-                     first: str, words: str, plan: Plan | None, note: str) -> dict[str, Any]:
+                     first: str, words: str, plan: Plan | None, note: str, aloud: bool
+                     ) -> dict[str, Any]:
         chat, recent = await self._history(user_id, n)
         # System first: a greeting or a thanks never reaches a model.
         if plan is None and not note and (line := smalltalk.reply(words, first, recent)):
@@ -516,6 +564,8 @@ class PhoneAssistant:
                     + ran + "\nSay in a line what was done and what wasn't, and why. If you can "
                     "put it right (look it up), add the corrected steps: they get Yes and No "
                     "again. Don't add the steps that worked.")
+        if aloud:
+            note = f"{note}\n\n{voice.ALOUD}".strip()
         shown: list[dict[str, Any]] = []
 
         async def doing(text: str) -> None:
@@ -526,7 +576,7 @@ class PhoneAssistant:
             shown[:] = rows
             return said
 
-        turn = Turn(known.person, {}, on_say=doing, effort=EFFORT)
+        turn = Turn(known.person, {}, on_say=doing, effort=EFFORT_ALOUD if aloud else EFFORT)
         if known.oversees and self._worker is not None:
             turn.on_team_list = team_list
         text = await self.brain.answer(turn, chat=chat, context=self._context(known, first, note))

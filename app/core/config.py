@@ -468,6 +468,20 @@ class Settings(BaseSettings):
     #: A file sent with no words: wait this long for them to type what it's
     #: for before asking, in seconds.
     it_support_file_wait_seconds: float = 8.0
+    #: Sound turned into words with Groq's Whisper (GROQ_API_KEY).
+    it_support_voice_enabled: bool = True
+    it_support_voice_model: str = "whisper-large-v3"
+    #: The language it is heard in ("" lets Whisper guess; it guessed Bengali
+    #: for Indian English on 2026-11-19).
+    it_support_voice_language: str = "en"
+    #: Words turned into sound (Azure Speech): the key and region of a Speech
+    #: or AI Services resource, and the voice.
+    azure_speech_key: str = ""
+    azure_speech_region: str = ""
+    it_support_voice_replies: bool = True
+    it_support_voice_reply_voice: str = "en-US-AvaMultilingualNeural"
+    #: The voice of the phone app's assistant when it is talked with.
+    phone_voice: str = "en-US-Ava:DragonHDLatestNeural"
 
     # ── quote verification ─────────────────────────────────────────────
     #: The second check before a quote goes for approval: our code
