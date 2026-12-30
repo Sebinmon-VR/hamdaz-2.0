@@ -535,6 +535,29 @@ _TOOLS: Final[list[dict[str, Any]]] = [
 ]
 
 
+#: Claude refuses a request with more than 20 strict tools, and one whose
+#: strict schemas are together too large: with 20 of ours it said "the compiled
+#: grammar is too large" (2026-12-30; 19 and fewer passed). Well under that, for
+#: tools added later; and the first question of the day waits for them to be
+#: compiled (15 s with 19, 11 s with 12). Kept strict: the ERP's own, and the
+#: first of the extra ones, which changes a task.
+MAX_STRICT: Final = 12
+
+
+def capped(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The tools with at most MAX_STRICT strict: the ERP's own first (they're
+    first in the list), the extra lookups (a string or two each) as plain
+    tools, which don't need the schema enforced."""
+    out, strict = [], 0
+    for tool in tools:
+        if tool.get("strict"):
+            strict += 1
+            if strict > MAX_STRICT:
+                tool = {**tool, "strict": False}
+        out.append(tool)
+    return out
+
+
 @dataclass(slots=True)
 class Step:
     method: str
@@ -727,8 +750,8 @@ class Brain:
         being tried, only for the person it's tried on)."""
         if self.lookups is None:
             return _TOOLS
-        return _TOOLS + lookups_mod.offered(self._settings,
-                                            turn.person.email if turn is not None else "")
+        return capped(_TOOLS + lookups_mod.offered(
+            self._settings, turn.person.email if turn is not None else ""))
 
     def providers(self) -> list[Provider]:
         """IT_SUPPORT_BRAIN_PROVIDERS' order (blank: LLM_PROVIDERS'), of those
