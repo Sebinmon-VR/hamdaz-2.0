@@ -159,6 +159,20 @@ def may_update_task(project: Project, task: Any, viewer: Viewer) -> bool:
     return task.assignee_id is not None and task.assignee_id == viewer.user_id
 
 
+def may_log(project: Project, viewer: Viewer) -> bool:
+    """Whether they may write finished work into the project's report.
+
+    Whoever runs it, and anybody working on it: a person knows what they built
+    better than their lead does. A viewer may not, and neither may anybody
+    write into an archived project.
+    """
+    if project.is_archived:
+        return False
+    return may_manage(project, viewer) or member_role(project, viewer.user_id) in (
+        ProjectRole.LEAD, ProjectRole.MEMBER,
+    )
+
+
 def may_create(team_id: uuid.UUID, viewer: Viewer) -> bool:
     """Whether they may start a project for this team.
 

@@ -34,12 +34,14 @@ from app.models.project import (
     ProjectTask,
 )
 from app.models.user import User
+from app.projects import report as reporting
 from app.projects import service
 from app.projects.access import (
     COMPANY_WIDE,
     Viewer,
     may_administer,
     may_create,
+    may_log,
     may_manage,
     may_report_on,
     may_update_task,
@@ -76,11 +78,18 @@ from app.projects.schemas import (
     ProjectOut,
     ProjectPage,
     ProjectSummaryOut,
+    ReportLineOut,
+    ReportNextOut,
+    ReportOut,
+    ReportProjectOut,
+    ReportSectionOut,
     RollupOut,
     TaskEditIn,
     TaskIn,
     TaskOut,
     UpdateOut,
+    WorkEditIn,
+    WorkIn,
 )
 from app.projects.service import (
     ProjectConflictError,
@@ -188,6 +197,7 @@ def _task_out(
         assignee=_person(task.assignee),
         status=task.status,
         priority=task.priority,
+        kind=task.kind,
         percent_complete=task.percent_complete,
         start_on=task.start_on,
         due_on=task.due_on,
@@ -343,6 +353,7 @@ def _project_out(summary: service.Summary, viewer: Viewer) -> ProjectOut:
     return ProjectOut(
         **_summary_out(summary).model_dump(),
         description=project.description,
+        stage=(project.extra or {}).get("stage"),
         health=_health_out(summary),
         members=[
             MemberOut(
@@ -566,6 +577,160 @@ async def activity(
         updates=[_update_out(u, names) for u in updates],
         counts=counts,
     )
+
+
+# ── the report ─────────────────────────────────────────────────────────
+
+
+def _sheet_out(sheet: reporting.Sheet, viewer: Viewer) -> ReportProjectOut:
+    project = sheet.project
+    names = {m.id: m.name for m in project.milestones}
+
+    def mine(line: reporting.Line) -> bool:
+        return reporting.may_change(project, created_by_id=line.created_by_id, viewer=viewer)
+
+    return ReportProjectOut(
+        id=project.id, name=project.name, code=project.code, about=project.objective,
+        status=project.status, state=sheet.state, team=project.team.name, months=sheet.months,
+        sections=[
+            ReportSectionOut(
+                id=section.id, name=section.name, days=section.days,
+                items=[
+                    ReportLineOut(id=line.id, kind=line.kind, title=line.title,
+                                  done_on=line.done_on, can_change=mine(line))
+                    for line in section.lines
+                ],
+            )
+            for section in sheet.sections
+        ],
+        next=[
+            ReportNextOut(
+                id=line.id, title=line.title, section=names.get(line.milestone_id),
+                needs=line.waiting_for, who=line.who, due_on=line.due_on,
+                can_change=mine(line),
+                can_finish=mine(line) or line.assignee_id == viewer.user_id,
+            )
+            for line in sheet.next
+        ],
+        section_names=[m.name for m in sorted(project.milestones, key=lambda m: m.position)],
+        can_log=may_log(project, viewer), can_manage=may_manage(project, viewer),
+    )
+
+
+@router.get("/report", response_model=ReportOut, summary="Every project, section by section")
+async def report(
+    session: Session,
+    viewer: CurrentViewer,
+    _: ModuleGate,
+    team: Annotated[str | None, Query(description="Team handle (slug) or id")] = None,
+    project: Annotated[uuid.UUID | None, Query(description="Only this project")] = None,
+    since: Annotated[date | None, Query()] = None,
+    until: Annotated[date | None, Query()] = None,
+) -> ReportOut:
+    """What was built, improved and fixed in each project, and what is next.
+
+    The last six months unless a period is given. Open work is shown whatever
+    the period: what is still to do does not belong to a month.
+    """
+    until = until or _today()
+    if since is None:
+        year, month = until.year, until.month - 5
+        since = date(year, month, 1) if month > 0 else date(year - 1, month + 12, 1)
+    if since > until:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="The first day is after the last day."
+        )
+    found = await reporting.sheets(
+        session, viewer, since=since, until=until, project_id=project,
+        team_id=await _team_id(session, team) if team else None,
+    )
+    if project is not None and not found:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="That project does not exist."
+        )
+    return ReportOut(
+        since=since, until=until, months=reporting.months_between(since, until),
+        projects=[_sheet_out(s, viewer) for s in found],
+    )
+
+
+@router.post("/{project_id}/work", status_code=status.HTTP_201_CREATED,
+             summary="Write finished work into the report")
+async def add_work(
+    project_id: uuid.UUID,
+    body: WorkIn,
+    user: CurrentUser,
+    session: Session,
+    viewer: CurrentViewer,
+    _: ModuleGate,
+) -> dict[str, int]:
+    """Anybody working on the project may; work to come is the lead's to plan."""
+    project = await _load(session, project_id, viewer)
+    if not may_log(project, viewer):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only somebody working on this project can add to it.",
+        )
+    if body.kind == "next":
+        _require_manage(project, viewer)
+    try:
+        added = await reporting.add_work(
+            session, project, actor=user, viewer=viewer, **body.model_dump()
+        )
+    except ProjectError as exc:
+        raise _translate(exc) from exc
+    return {"added": added}
+
+
+def _work(project: Project, task_id: uuid.UUID, viewer: Viewer, *, finishing: bool) -> ProjectTask:
+    task = next((t for t in project.tasks if t.id == task_id), None)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such line")
+    if reporting.may_change(project, created_by_id=task.created_by_id, viewer=viewer):
+        return task
+    if finishing and may_update_task(project, task, viewer):
+        return task
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only the person who wrote this line, or whoever runs the project, can change it.",
+    )
+
+
+@router.patch("/{project_id}/work/{task_id}", status_code=status.HTTP_204_NO_CONTENT,
+              summary="Correct a line, or finish one under Next")
+async def edit_work(
+    project_id: uuid.UUID,
+    task_id: uuid.UUID,
+    body: WorkEditIn,
+    user: CurrentUser,
+    session: Session,
+    viewer: CurrentViewer,
+    _: ModuleGate,
+) -> None:
+    project = await _load(session, project_id, viewer)
+    task = _work(project, task_id, viewer, finishing=body.done)
+    changes = body.model_dump(exclude_unset=True)
+    if not reporting.may_change(project, created_by_id=task.created_by_id, viewer=viewer):
+        # Somebody finishing work they were given: that, and nothing about the plan.
+        changes = {k: v for k, v in changes.items() if k in {"done", "done_on", "kind"}}
+    try:
+        await reporting.change_work(session, project, task, actor=user, changes=changes)
+    except ProjectError as exc:
+        raise _translate(exc) from exc
+
+
+@router.delete("/{project_id}/work/{task_id}", status_code=status.HTTP_204_NO_CONTENT,
+               summary="Take a line out of the report")
+async def delete_work(
+    project_id: uuid.UUID,
+    task_id: uuid.UUID,
+    session: Session,
+    viewer: CurrentViewer,
+    _: ModuleGate,
+) -> None:
+    project = await _load(session, project_id, viewer)
+    task = _work(project, task_id, viewer, finishing=False)
+    await service.delete_task(session, project, task)
 
 
 # ── listing and creating ───────────────────────────────────────────────

@@ -52,6 +52,7 @@ from app.models.project import (
     TaskPriority,
     TaskStatus,
     UpdateKind,
+    WorkKind,
 )
 from app.models.user import User
 from app.notifications import service as notifications
@@ -268,6 +269,11 @@ async def update(
         "start_on", "target_end_on", "actual_end_on", "budget_amount",
         "spend_amount", "currency", "percent_complete",
     }
+    # The team's own word for where it stands ("First version"), shown on the
+    # report in place of the status. Not a column: nothing is ever counted by it.
+    if "stage" in changes:
+        stage = (changes.pop("stage") or "").strip()
+        project.extra = {**(project.extra or {}), "stage": stage or None}
     unknown = set(changes) - simple
     if unknown:
         raise ProjectError(f"Cannot change: {', '.join(sorted(unknown))}")
@@ -637,6 +643,7 @@ async def add_task(
     start_on: date | None = None,
     due_on: date | None = None,
     estimate_hours: Decimal | None = None,
+    kind: str = WorkKind.BUILT,
 ) -> ProjectTask:
     """Add one task, and tell whoever it lands on.
 
@@ -664,6 +671,7 @@ async def add_task(
         assignee_id=assignee_id,
         status=status,
         priority=priority,
+        kind=kind,
         percent_complete=100 if status == TaskStatus.DONE else 0,
         start_on=start_on,
         due_on=due_on,
@@ -711,7 +719,7 @@ async def update_task(
     allowed = {
         "title", "detail", "milestone_id", "assignee_id", "status", "priority",
         "percent_complete", "start_on", "due_on", "estimate_hours",
-        "spent_hours", "blocked_reason", "position",
+        "spent_hours", "blocked_reason", "position", "kind",
     }
     unknown = set(changes) - allowed
     if unknown:
@@ -721,6 +729,8 @@ async def update_task(
         raise ProjectError(f"status must be one of: {', '.join(TaskStatus)}")
     if "priority" in changes and changes["priority"] not in set(TaskPriority):
         raise ProjectError(f"priority must be one of: {', '.join(TaskPriority)}")
+    if "kind" in changes and changes["kind"] not in set(WorkKind):
+        raise ProjectError(f"kind must be one of: {', '.join(WorkKind)}")
     if changes.get("milestone_id") is not None and not any(
         m.id == changes["milestone_id"] for m in project.milestones
     ):

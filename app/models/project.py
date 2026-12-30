@@ -162,6 +162,19 @@ OPEN_TASK_STATUSES: frozenset[str] = frozenset(
 )
 
 
+class WorkKind(StrEnum):
+    """What a piece of finished work was, for the report the projects are read as.
+
+    Three words and no more: something new, something made better, something
+    put right. It is asked of a task because only the person who did it knows,
+    and it decides which column of the report the line stands in.
+    """
+
+    BUILT = "built"
+    IMPROVED = "improved"
+    FIXED = "fixed"
+
+
 class TaskPriority(StrEnum):
     LOW = "low"
     MEDIUM = "medium"
@@ -550,6 +563,11 @@ class ProjectTask(Base, UUIDPrimaryKey, Timestamped):
     priority: Mapped[str] = mapped_column(
         String(12), default=TaskPriority.MEDIUM,
         server_default=text("'medium'"), nullable=False,
+    )
+    #: Built, improved or fixed: the column of the report it stands in.
+    kind: Mapped[str] = mapped_column(
+        String(10), default=WorkKind.BUILT,
+        server_default=text("'built'"), nullable=False,
     )
     percent_complete: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False

@@ -17,7 +17,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -30,6 +30,7 @@ from app.models.project import (
     RagTrend,
     TaskPriority,
     TaskStatus,
+    WorkKind,
 )
 from app.projects.progress import GRAINS
 
@@ -39,6 +40,7 @@ Trend = Literal["improving", "steady", "declining"]
 Role = Literal["lead", "member", "viewer"]
 TaskState = Literal["not_started", "in_progress", "blocked", "done", "dropped"]
 Priority = Literal["low", "medium", "high", "critical"]
+Kind = Literal["built", "improved", "fixed"]
 Plan = Literal["on_plan", "off_plan_no_impact", "off_plan_impact"]
 IssueState = Literal["open", "in_progress", "resolved", "closed"]
 WindowGrain = Literal["day", "week", "month", "quarter", "year", "custom"]
@@ -53,6 +55,7 @@ assert set(Trend.__args__) == set(RagTrend)
 assert set(Role.__args__) == set(ProjectRole)
 assert set(TaskState.__args__) == set(TaskStatus)
 assert set(Priority.__args__) == set(TaskPriority)
+assert set(Kind.__args__) == set(WorkKind)
 assert set(Plan.__args__) == set(MilestonePlan)
 assert set(IssueState.__args__) == set(IssueStatus)
 assert set(WindowGrain.__args__) == set(GRAINS)
@@ -150,6 +153,8 @@ class TaskIn(BaseModel):
     assignee_id: uuid.UUID | None = None
     status: TaskState = "not_started"
     priority: Priority = "medium"
+    #: Built, improved or fixed: where it stands on the report once done.
+    kind: Kind = "built"
     start_on: date | None = None
     due_on: date | None = None
     estimate_hours: Decimal | None = Field(default=None, ge=0, le=100000)
@@ -170,6 +175,7 @@ class TaskEditIn(BaseModel):
     assignee_id: uuid.UUID | None = None
     status: TaskState | None = None
     priority: Priority | None = None
+    kind: Kind | None = None
     percent_complete: int | None = Field(default=None, ge=0, le=100)
     start_on: date | None = None
     due_on: date | None = None
@@ -194,6 +200,7 @@ class TaskOut(BaseModel):
     assignee: PersonOut | None
     status: str
     priority: str
+    kind: str
     percent_complete: int
     start_on: date | None
     due_on: date | None
@@ -352,6 +359,8 @@ class ProjectEditIn(BaseModel):
     #: The lead's own completion figure. Null hands the number back to the
     #: tasks, which is the default and usually the right answer.
     percent_complete: int | None = Field(default=None, ge=0, le=100)
+    #: The team's own word for where it stands, shown instead of the status.
+    stage: str | None = Field(default=None, max_length=40)
 
 
 class RollupOut(BaseModel):
@@ -398,6 +407,8 @@ class ProjectSummaryOut(BaseModel):
 
 class ProjectOut(ProjectSummaryOut):
     description: str | None
+    #: The team's own word for where it stands, when it set one.
+    stage: str | None = None
     health: HealthOut
     members: list[MemberOut]
     milestones: list[MilestoneOut]
@@ -497,3 +508,81 @@ class BoardOut(BaseModel):
     tasks: list[MyTaskOut]
     projects: list[ProjectSummaryOut]
     portfolio: PortfolioOut
+
+
+# ── the report ─────────────────────────────────────────────────────────
+
+
+class ReportLineOut(BaseModel):
+    """One piece of finished work, in the few words the report shows."""
+
+    id: uuid.UUID
+    kind: str
+    title: str
+    done_on: date
+    can_change: bool
+
+
+class ReportSectionOut(BaseModel):
+    #: Null for finished work nobody put in a section.
+    id: uuid.UUID | None
+    name: str
+    days: list[date]
+    items: list[ReportLineOut]
+
+
+class ReportNextOut(BaseModel):
+    """Work still to do. ``needs`` is what it waits for, in the team's words."""
+
+    id: uuid.UUID
+    title: str
+    section: str | None
+    needs: str | None
+    who: str | None
+    due_on: date | None
+    can_change: bool
+    #: Its assignee may finish it without being able to reword it.
+    can_finish: bool
+
+
+class ReportProjectOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    code: str | None
+    about: str | None
+    status: str
+    state: str
+    team: str
+    #: Pieces of work finished in each month of the period, by "2026-12".
+    months: dict[str, int]
+    sections: list[ReportSectionOut]
+    next: list[ReportNextOut]
+    #: Every section the project has, so work can be added to an empty one.
+    section_names: list[str]
+    can_log: bool
+    can_manage: bool
+
+
+class ReportOut(BaseModel):
+    since: date
+    until: date
+    months: list[str]
+    projects: list[ReportProjectOut]
+
+
+class WorkIn(BaseModel):
+    """Finished work to write down, one line each; ``next`` for work to come."""
+
+    section: str = Field(default="", max_length=300)
+    kind: Literal["built", "improved", "fixed", "next"] = "built"
+    items: list[Annotated[str, Field(max_length=200)]] = Field(min_length=1, max_length=50)
+    done_on: date | None = None
+
+
+class WorkEditIn(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    section: str | None = Field(default=None, max_length=300)
+    kind: Kind | None = None
+    done_on: date | None = None
+    #: Finishes a line that stood under Next.
+    done: bool = False
