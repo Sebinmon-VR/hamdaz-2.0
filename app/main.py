@@ -46,6 +46,8 @@ from app.directory.graph import GraphDirectory
 from app.directory.router import router as directory_router
 from app.enquiries.claude import ClaudeEnquiry
 from app.enquiries.router import router as enquiries_router
+from app.books.cache import BooksCache
+from app.books.router import router as books_router
 from app.finance.cache import PnlCache
 from app.finance.router import router as finance_router
 from app.followups.mailer import FollowupMailer
@@ -171,6 +173,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # app asks of Zoho, and the figures are identical for every viewer — so one
     # cache serves everyone who is allowed to see them. See app/finance/cache.py.
     app.state.pnl_cache = PnlCache()
+    # The lists behind the Zoho pages, each kept five minutes. See app/books.
+    app.state.books_cache = BooksCache()
     # Win rates over the estimate history. One sweep serves every draft, and
     # it is a read of Zoho only — nothing is written there.
     app.state.win_rates = WinRates()
@@ -440,6 +444,7 @@ def create_app() -> FastAPI:
     app.include_router(hr_org_router, prefix=settings.api_prefix)
     app.include_router(hr_router, prefix=settings.api_prefix)
     app.include_router(finance_router, prefix=settings.api_prefix)
+    app.include_router(books_router, prefix=settings.api_prefix)
     # Admin first: /reports/admin/... must be matched before /reports/{id},
     # which would otherwise try to read "admin" as a report id.
     app.include_router(admin_router, prefix=settings.api_prefix)

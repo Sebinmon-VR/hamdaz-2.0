@@ -144,6 +144,10 @@ FINANCE_ROLES: Final[frozenset[str]] = frozenset(
 #: note if you want managers to be able to mint super admins.
 SUPER_ADMIN_GRANTORS: Final[frozenset[str]] = frozenset({SUPER_ADMIN})
 
+#: And the CEO's role likewise: it opens the Zoho figures and approves payroll,
+#: so a manager must not be able to give it, to themselves or anybody.
+CEO_GRANTORS: Final[frozenset[str]] = frozenset({SUPER_ADMIN, "ceo"})
+
 #: The account bootstrapped as super admin so the system has a first
 #: administrator. Everything after that is granted through the API.
 BOOTSTRAP_SUPER_ADMIN_EMAIL: Final = "sebin@hamdaz.com"

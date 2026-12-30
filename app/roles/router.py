@@ -22,7 +22,7 @@ from app.directory.router import get_directory
 from app.models.role import RoleScope, UserRole
 from app.models.user import User
 from app.roles import service
-from app.roles.catalogue import ADMIN_ROLES, SUPER_ADMIN, SUPER_ADMIN_GRANTORS
+from app.roles.catalogue import ADMIN_ROLES, CEO_GRANTORS, SUPER_ADMIN, SUPER_ADMIN_GRANTORS
 from app.roles.deps import AdminUser, CurrentRoles
 from app.roles.schemas import (
     AssignRole,
@@ -179,6 +179,11 @@ async def assign_role(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only a super admin can grant super admin",
         )
+    if payload.role_key == "ceo" and CEO_GRANTORS.isdisjoint(roles):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a super admin or the CEO can grant the CEO role",
+        )
 
     # user_id may be a local users.id or an Entra object id — an admin picking a
     # colleague out of the directory has the latter, and that person may never
@@ -214,6 +219,11 @@ async def revoke_role(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only a super admin can revoke super admin",
+        )
+    if role_key == "ceo" and CEO_GRANTORS.isdisjoint(roles):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a super admin or the CEO can revoke the CEO role",
         )
 
     target = await session.get(User, user_id) or await session.scalar(

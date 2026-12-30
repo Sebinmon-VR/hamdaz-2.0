@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.access import service as access_service
 from app.attendance import service as attendance_service
 from app.auth.deps import CurrentUser
+from app.books.access import BOOKS_ROLES
 from app.core.db import get_session
 from app.leave import service as leave_service
 from app.mobile.assistant import PhoneAssistant
@@ -41,7 +42,6 @@ from app.models.team import Team, TeamMembership
 from app.payroll.access import Access as PayrollAccess
 from app.quotewatch import offers as quote_offers
 from app.quoting import service as quoting_service
-from app.roles.catalogue import FINANCE_ROLES
 from app.roles.deps import CurrentRoles
 
 router = APIRouter(prefix="/app", tags=["phone app"])
@@ -106,8 +106,10 @@ async def home(user: CurrentUser, roles: CurrentRoles, session: Session,
         features.append("website_enquiries")
     if payroll.can_view:
         features.append("payroll")
-    if roles & FINANCE_ROLES:
-        features.append("finance")
+    # The Zoho pages took the place of "finance": Zoho refuses us the accounts a
+    # profit and loss is made of, so that page could only show an error.
+    if roles & BOOKS_ROLES:
+        features.append("zoho")
     if await assistant.on():
         features.append("assistant")
         if await assistant.talks():

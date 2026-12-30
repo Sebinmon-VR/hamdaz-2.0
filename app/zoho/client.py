@@ -349,6 +349,17 @@ class ZohoBooks:
         )
         return list(payload.get("items") or [])
 
+    async def items_page(self, text: str, *, page: int, per_page: int) -> tuple[list[dict], bool]:
+        """One page of the items whose name matches, and whether more follow.
+        There are more items than a full sweep reads, so they come by the page."""
+        payload = await self._get(
+            "/items",
+            {"search_text": text or None, "page": page, "per_page": per_page},
+            scope="ZohoBooks.items.READ",
+        )
+        more = bool((payload.get("page_context") or {}).get("has_more_page"))
+        return list(payload.get("items") or []), more
+
     async def taxes(self) -> list[dict]:
         """The organisation's taxes (VAT rates), with their ids."""
         return list((await self._get("/settings/taxes", scope="ZohoBooks.settings.READ")).get("taxes") or [])
@@ -535,6 +546,16 @@ class ZohoBooks:
 
         logger.warning("zoho paging stopped at %d pages for %s", _MAX_PAGES, path)
         return rows[:limit] if limit is not None else rows
+
+    async def page_of(self, endpoint: Endpoint, page: int) -> tuple[list[dict], bool]:
+        """One page of a catalogue endpoint, and whether more follow: for a
+        caller that reads several pages side by side."""
+        payload = await self._get(
+            self._resolve(endpoint, None), {"page": page, "per_page": _PAGE_SIZE},
+            scope=endpoint.scope,
+        )
+        more = bool((payload.get("page_context") or {}).get("has_more_page"))
+        return _rows_from(payload, endpoint), more
 
     async def get_row(
         self, endpoint: Endpoint, record_id: str, *, parent_id: str | None = None

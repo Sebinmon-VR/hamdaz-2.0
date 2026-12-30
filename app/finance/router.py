@@ -25,6 +25,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
+from app.books.access import BOOKS_ROLES
 from app.core.config import get_settings
 from app.finance import service
 from app.finance.accounts import Section
@@ -54,6 +55,9 @@ router = APIRouter(prefix="/finance", tags=["finance"])
 #: added without it — the failure mode being silent, and the data being the
 #: company's accounts.
 FinanceUser = Annotated[object, Depends(require_roles(*FINANCE_ROLES))]
+#: Zoho's rows as they are: the same lists as the Zoho pages, so the same people
+#: and nobody else ("only for the CEO and super users", the user, 2026-12-30).
+BooksUser = Annotated[object, Depends(require_roles(*BOOKS_ROLES))]
 
 
 def get_zoho(request: Request) -> ZohoBooks:
@@ -342,7 +346,7 @@ async def zoho_diagnostics(_: FinanceUser, zoho: Zoho) -> DiagnosticsOut:
 
 
 @router.get("/zoho", summary="Every Zoho endpoint this module can read")
-async def zoho_endpoints(_: FinanceUser) -> dict:
+async def zoho_endpoints(_: BooksUser) -> dict:
     """The catalogue itself, without calling Zoho.
 
     What ``/finance/zoho/{endpoint}`` accepts, and which scope each needs. Free
@@ -367,7 +371,7 @@ async def zoho_endpoints(_: FinanceUser) -> dict:
 @router.get("/zoho/{endpoint_key}", summary="Read one Zoho endpoint directly")
 async def zoho_passthrough(
     endpoint_key: str,
-    _: FinanceUser,
+    _: BooksUser,
     zoho: Zoho,
     limit: Annotated[int, Query(ge=1, le=2000)] = 200,
     date_start: Annotated[str | None, Query(description="YYYY-MM-DD")] = None,

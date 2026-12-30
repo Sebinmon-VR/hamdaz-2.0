@@ -22,7 +22,7 @@ import re
 from typing import Any
 
 #: Pages whose screen is never sent to a model: pay and personal HR records.
-PRIVATE_PREFIXES = ("/payroll", "/hr/people", "/hr/me", "/hr/reviews", "/hr/my-reviews")
+PRIVATE_PREFIXES = ("/payroll", "/zoho", "/hr/people", "/hr/me", "/hr/reviews", "/hr/my-reviews")
 
 #: Words on a button the agent must never press itself.
 NEVER_PRESS = re.compile(

@@ -49,9 +49,9 @@ logger = logging.getLogger("hamdaz.itsupport")
 
 API: Final = "/api/v1"
 #: Never shown, never called: signing in, the public site's own forms,
-#: finance and payroll (not even read), and the agent's own settings.
+#: finance, payroll and the Zoho pages (not even read), and the agent's own settings.
 HIDDEN: Final = ("/api/v1/auth", "/apply", "/careers", "/website", "/health", "/sandbox",
-                 "/api/v1/finance", "/api/v1/payroll", "/api/v1/it-support")
+                 "/api/v1/finance", "/api/v1/payroll", "/api/v1/zoho", "/api/v1/it-support")
 
 #: Each API area's ERP module (``app.access.catalogue``). ``PERSONAL``: the
 #: person's own things, open to everyone it answers. ``ADMIN``: areas no

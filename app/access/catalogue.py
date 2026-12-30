@@ -286,6 +286,18 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         ),
     ),
     ModuleSpec(
+        key="zoho",
+        name="Zoho",
+        description=(
+            "Customers, suppliers, orders, bills, quotes, delivery notes and "
+            "items from Zoho Books, in our own pages and to read only. Opened "
+            "by role, never granted to a team: super admins and the CEO. See "
+            "app/books/access.py."
+        ),
+        admin_only=True,
+        pages=(PageSpec("zoho", "Zoho", "/zoho"),),
+    ),
+    ModuleSpec(
         key="payroll",
         name="Payroll",
         description=(
