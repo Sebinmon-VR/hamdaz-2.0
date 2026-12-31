@@ -87,6 +87,7 @@ from app.models.user import User
 from app.proposals import mirror
 from app.proposals.router import get_sharepoint
 from app.proposals.sharepoint import SharePointError, SharePointProposals
+from app.push import kinds as push_kinds
 from app.quoting import (
     agent_chat,
     bidpack,
@@ -190,6 +191,10 @@ async def require_module(
 #: every time a route is added is a gate that will eventually be missed, and the
 #: route that misses it will be the one nobody thinks to check.
 logger = logging.getLogger("hamdaz.quoting")
+
+#: What a decision is called on the requester's phone; a comment decides nothing.
+_DECIDED = {"approve": "Quote approved", "reject": "Quote rejected",
+            "rework": "Quote sent back for changes"}
 
 router = APIRouter(
     prefix="/quote-requests",
@@ -3016,6 +3021,13 @@ async def _notify_approvers(
         ),
         stamp=True,
     )
+    await push_kinds.tell(
+        session, push_kinds.QUOTE_APPROVAL, users=people, without=without,
+        title=f"Quote to approve: {request.title}",
+        body=f"For {request.customer_name}." if request.customer_name else None,
+        link=f"/quote-requests/{request.id}",
+        about=f"{request.id}:{len(request.reviews)}",
+    )
 
 
 @router.post(
@@ -3180,6 +3192,13 @@ async def review(
             review=record,
         ),
     )
+    if (said := _DECIDED.get(str(record.action))) is not None:
+        await push_kinds.tell(
+            session, push_kinds.QUOTE_DECISION, users=[request.created_by, request.assigned_to],
+            without=user.id, title=f"{said}: {request.title}",
+            body=record.note or f"By {user.display_name}.",
+            link=f"/quote-requests/{request.id}", about=str(record.id),
+        )
     return await _out(session, request, user=user, roles=roles)
 
 

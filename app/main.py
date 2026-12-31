@@ -54,6 +54,7 @@ from app.followups.mailer import FollowupMailer
 from app.followups.router import router as followups_router
 from app.followups.worker import FollowupWorker
 from app.forms.router import router as templates_router
+from app.hr.calendar_mail import CalendarMailWorker
 from app.hr.calendar_router import router as hr_calendar_router
 from app.hr.org_public import router as org_public_router
 from app.hr.org_router import router as hr_org_router
@@ -77,6 +78,9 @@ from app.mailwatch.worker import MailWatchWorker
 from app.meetings.calendar import GraphCalendar
 from app.meetings.router import router as meetings_router
 from app.mobile.router import router as mobile_router
+from app.push.phone_router import router as push_phone_router
+from app.push.router import router as push_router
+from app.push.worker import PushWorker
 from app.notifications.router import router as notifications_router
 from app.nova.bot import TeamsBot
 from app.nova.chat import NovaChat
@@ -247,6 +251,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # exclusion from assignment needs no loop - see app/hr/staff.py.
     app.state.staff_worker = StaffWorker(factory=get_session_factory())
     app.state.staff_worker.start()
+    # Mails a holiday or notice HR set to "Send by email", once per person it
+    # is for. Off unless HR_CALENDAR_MAIL_ENABLED - see app/hr/calendar_mail.py.
+    app.state.hr_calendar_mail_worker = CalendarMailWorker(
+        factory=get_session_factory(),
+        settings=settings,
+        mailer=GraphMailer(settings, http),
+    )
+    app.state.hr_calendar_mail_worker.start()
+    # Notifications on phones: messages, holidays and the alerts that are
+    # switched on. One server sends (production) - see app/push/worker.py.
+    app.state.push_worker = PushWorker(
+        factory=get_session_factory(), http=http, settings=settings)
+    app.state.push_worker.start()
     # Each open task's BCD as an event in its holder's Outlook calendar. Off
     # until a super admin turns it on - see app/taskcalendar.
     app.state.task_calendar = TaskCalendar(settings, http)
@@ -348,6 +365,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.reminder_worker.stop()
         await app.state.bcd_worker.stop()
         await app.state.staff_worker.stop()
+        await app.state.hr_calendar_mail_worker.stop()
+        await app.state.push_worker.stop()
         await app.state.task_calendar_worker.stop()
         await app.state.ariba_worker.stop()
         await app.state.mailwatch_worker.stop()
@@ -409,6 +428,8 @@ def create_app() -> FastAPI:
     app.include_router(auth_router, prefix=settings.api_prefix)
     app.include_router(auth_phone_router, prefix=settings.api_prefix)
     app.include_router(mobile_router, prefix=settings.api_prefix)
+    app.include_router(push_phone_router, prefix=settings.api_prefix)
+    app.include_router(push_router, prefix=settings.api_prefix)
     app.include_router(directory_router, prefix=settings.api_prefix)
     app.include_router(roles_router, prefix=settings.api_prefix)
     app.include_router(teams_router, prefix=settings.api_prefix)

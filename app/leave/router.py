@@ -33,6 +33,7 @@ from app.leave.schemas import (
 from app.leave.service import LeaveConflictError, LeaveError, LeaveNotFoundError
 from app.models.leave import LeaveRequest, LeaveStatus
 from app.models.user import User
+from app.push import kinds as push_kinds
 
 router = APIRouter(
     prefix="/leave",
@@ -115,6 +116,22 @@ async def _notify(session: AsyncSession, mailer: LeaveMailer, request: LeaveRequ
     await session.flush()
 
 
+def _dates(request: LeaveRequest) -> str:
+    first, last = (f"{d:%a} {d.day} {d:%b}" for d in (request.start_date, request.end_date))
+    return first if first == last else f"{first} to {last}"
+
+
+async def _tell_person(session: AsyncSession, request: LeaveRequest, actor: User) -> None:
+    """On the phone of whoever asked, when that alert is switched on."""
+    yes = request.status == LeaveStatus.APPROVED
+    note = (request.decision_note or "").strip()
+    await push_kinds.tell(
+        session, push_kinds.LEAVE_DECISION, users=[request.user], without=actor.id,
+        title="Leave approved" if yes else "Leave refused",
+        body=f"{_dates(request)}. {note}".strip(" "), link="/leave",
+        about=f"{request.id}:{request.status}")
+
+
 # ── requesting ─────────────────────────────────────────────────────────
 
 
@@ -145,6 +162,11 @@ async def create_request(
         raise _translate(exc) from exc
 
     await _notify(session, mailer, request)
+    if request.status == LeaveStatus.PENDING:
+        await push_kinds.tell(
+            session, push_kinds.LEAVE_REQUEST, users=await service.hr_members(session),
+            without=user.id, title=f"Leave to decide: {user.display_name}", body=_dates(request),
+            link="/leave/requests", about=str(request.id))
     return _out(request)
 
 
@@ -214,6 +236,7 @@ async def approve_request(
         )
     except LeaveError as exc:
         raise _translate(exc) from exc
+    await _tell_person(session, request, actor)
     return _out(request)
 
 
@@ -230,6 +253,7 @@ async def reject_request(
         await service.reject(session, request=request, actor=actor, note=payload.note)
     except LeaveError as exc:
         raise _translate(exc) from exc
+    await _tell_person(session, request, actor)
     return _out(request)
 
 

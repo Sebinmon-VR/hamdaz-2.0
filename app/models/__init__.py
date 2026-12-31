@@ -47,6 +47,7 @@ from app.models.project import (
     UpdateKind,
 )
 from app.models.proposal_index import MirrorState, ProposalIndexItem
+from app.models.push import PushMessage, PushPhone, PushRule, PushSend
 from app.models.report import (
     CADENCE_GRAIN,
     DeliveryStatus,
@@ -107,7 +108,15 @@ from app.models.payroll import (
     RunStatus,
 )
 from app.models.employment import EmployeeExit, EmploymentEvent, ExitKind
-from app.models.hr_calendar import CalendarKind, HrCalendarEntry, HrCalendarSeen, Office
+from app.models.hr_calendar import (
+    CalendarKind,
+    HrCalendarEntry,
+    HrCalendarMailed,
+    HrCalendarPerson,
+    HrCalendarSeen,
+    HrCalendarTeam,
+    Office,
+)
 from app.models.org import OrgPerson, OrgPublication, OrgPublishedPhoto, OrgTeam
 from app.models.enquiry import EnquiryAnalysis, EnquiryDocument, EnquiryLine
 from app.models.hr import (
@@ -167,7 +176,10 @@ __all__ = [
     "QuoteWatchSettings",
     "CalendarKind",
     "HrCalendarEntry",
+    "HrCalendarMailed",
+    "HrCalendarPerson",
     "HrCalendarSeen",
+    "HrCalendarTeam",
     "Office",
     "EmployeeExit",
     "EmploymentEvent",
@@ -205,6 +217,10 @@ __all__ = [
     "UserAgent",
     "NotificationKind",
     "ProposalIndexItem",
+    "PushMessage",
+    "PushPhone",
+    "PushRule",
+    "PushSend",
     "CLOSED_PROJECT_STATUSES",
     "IssueStatus",
     "MilestonePlan",

@@ -656,6 +656,44 @@ class Settings(BaseSettings):
     def website_enquiry_recipient_list(self) -> list[str]:
         return [e.strip() for e in self.website_enquiry_recipients.split(",") if e.strip()]
 
+    # ── HR calendar email ──────────────────────────────────────────────
+    #: Mail holidays and notices that HR has set to "Send by email", once per
+    #: person, from their "show from" day (see app/hr/calendar_mail.py). Off by
+    #: default so a laptop sharing the database never mails staff; set it on
+    #: the production backend.
+    hr_calendar_mail_enabled: bool = False
+    #: The mailbox it is sent from. Blank: IT_SUPPORT_EMAIL.
+    hr_calendar_mail_from: str = ""
+    #: For a trial: when set (comma-separated), only these addresses are
+    #: mailed. Everyone else is left unmailed and unrecorded, so they still get
+    #: it once the trial list is cleared.
+    hr_calendar_mail_only_to: str = ""
+    #: Not before this office time (Dubai) on a day: nobody gets a holiday mail
+    #: at 2 a.m. because an entry was saved late.
+    hr_calendar_mail_from_time: str = "09:00"
+
+    @property
+    def hr_calendar_mail_only_list(self) -> set[str]:
+        return {e.strip().lower() for e in self.hr_calendar_mail_only_to.split(",") if e.strip()}
+
+    # ── notifications on phones (app/push) ─────────────────────────────
+    #: The loop that sends them. Unset: production only, as a laptop on the
+    #: same database would send too.
+    push_worker_enabled: bool | None = None
+    #: For a trial: when set (comma-separated), only these people's phones get
+    #: anything, whatever is sent.
+    push_only_to: str = ""
+
+    @property
+    def push_worker_on(self) -> bool:
+        if self.push_worker_enabled is not None:
+            return self.push_worker_enabled
+        return self.environment == "production"
+
+    @property
+    def push_only_list(self) -> set[str]:
+        return {e.strip().lower() for e in self.push_only_to.split(",") if e.strip()}
+
     # ── machine callers ────────────────────────────────────────────────
     #: Lets a service call this API with a header instead of a user session.
     #: Unset means header auth is off entirely — an empty key must never
